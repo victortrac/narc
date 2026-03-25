@@ -1,0 +1,1376 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/victortrac/auditor/internal/events"
+	"github.com/victortrac/auditor/internal/review"
+	"github.com/victortrac/auditor/internal/taint"
+	"github.com/victortrac/auditor/internal/watchlist"
+)
+
+func setupTestServer(t *testing.T) *Server {
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	return srv
+}
+
+func setupTestServerWithHooks(t *testing.T, onRuleApply RuleAppliedFunc, onWatchlistUpdate WatchlistUpdatedFunc, onTaintSnapshot TaintSnapshotFunc, onEventUpdate EventUpdatedFunc) (*Server, string) {
+	t.Helper()
+
+	dir := t.TempDir()
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("failed to create watchlist store: %v", err)
+	}
+	silenceStore, err := review.NewStore(fmt.Sprintf("%s/event-silences.json", dir))
+	if err != nil {
+		t.Fatalf("failed to create silence store: %v", err)
+	}
+
+	eventCh := make(chan events.Event, 100)
+	processor := events.NewProcessor(eventCh, time.Minute, 10000)
+
+	return NewServer(store, silenceStore, processor, "test-token", 0, dir, onRuleApply, onWatchlistUpdate, onTaintSnapshot, onEventUpdate), dir
+}
+
+func authHeader() string {
+	return "Bearer test-token"
+}
+
+// --- Watchlist entry and rule CRUD tests ---
+
+func TestAddWatchlistEntry(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	entry := watchlist.WatchlistEntry{
+		Path: "/etc/passwd",
+	}
+	bodyJSON, _ := json.Marshal(entry)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var created watchlist.WatchlistEntry
+	if err := json.NewDecoder(w.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created entry: %v", err)
+	}
+	if created.ID == "" {
+		t.Error("expected entry to have an auto-generated ID")
+	}
+	if created.Path != "/etc/passwd" {
+		t.Errorf("path = %q, want %q", created.Path, "/etc/passwd")
+	}
+}
+
+func TestAddWatchlistNetworkEntry(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	entry := watchlist.WatchlistEntry{
+		Destination: "github.com:443",
+	}
+	bodyJSON, _ := json.Marshal(entry)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/network", bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var created watchlist.WatchlistEntry
+	if err := json.NewDecoder(w.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created entry: %v", err)
+	}
+	if created.Destination != "github.com:443" {
+		t.Errorf("destination = %q, want %q", created.Destination, "github.com:443")
+	}
+}
+
+func TestRemoveWatchlistEntry(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	// Add an entry first
+	entry := watchlist.WatchlistEntry{Path: "/tmp/test"}
+	bodyJSON, _ := json.Marshal(entry)
+	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var created watchlist.WatchlistEntry
+	json.NewDecoder(w.Body).Decode(&created)
+
+	// Delete it
+	req2 := httptest.NewRequest(http.MethodDelete, "/api/watchlist/files/"+created.ID, nil)
+	req2.Header.Set("Authorization", authHeader())
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusOK {
+		t.Fatalf("delete: expected 200, got %d: %s", w2.Code, w2.Body.String())
+	}
+}
+
+func TestAddRuleToEntry(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	// Add an entry
+	entry := watchlist.WatchlistEntry{Path: "/etc/passwd"}
+	bodyJSON, _ := json.Marshal(entry)
+	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	var created watchlist.WatchlistEntry
+	json.NewDecoder(w.Body).Decode(&created)
+
+	// Add a rule to the entry
+	rule := watchlist.Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "allow",
+	}
+	ruleJSON, _ := json.Marshal(rule)
+	req2 := httptest.NewRequest(http.MethodPost, "/api/watchlist/files/"+created.ID+"/rules", bytes.NewReader(ruleJSON))
+	req2.Header.Set("Authorization", authHeader())
+	req2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", w2.Code, w2.Body.String())
+	}
+
+	var createdRule watchlist.Rule
+	if err := json.NewDecoder(w2.Body).Decode(&createdRule); err != nil {
+		t.Fatalf("decode rule: %v", err)
+	}
+	if createdRule.ID == "" {
+		t.Error("expected rule to have an auto-generated ID")
+	}
+	if createdRule.Decision != "allow" {
+		t.Errorf("decision = %q, want %q", createdRule.Decision, "allow")
+	}
+}
+
+func TestAddWatchlistEntryReloadsWatchlist(t *testing.T) {
+	calls := 0
+	srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
+		calls++
+		return nil
+	}, nil, nil)
+	handler := srv.Handler()
+
+	entry := watchlist.WatchlistEntry{Path: "/etc/passwd"}
+	bodyJSON, _ := json.Marshal(entry)
+	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	if calls != 1 {
+		t.Fatalf("watchlist callback calls = %d, want 1", calls)
+	}
+}
+
+func TestUpdateRule(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	// Add entry + rule
+	entry := watchlist.WatchlistEntry{Path: "/etc/passwd"}
+	bodyJSON, _ := json.Marshal(entry)
+	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	var created watchlist.WatchlistEntry
+	json.NewDecoder(w.Body).Decode(&created)
+
+	rule := watchlist.Rule{Executable: "/usr/bin/cat", Decision: "allow"}
+	ruleJSON, _ := json.Marshal(rule)
+	req2 := httptest.NewRequest(http.MethodPost, "/api/watchlist/files/"+created.ID+"/rules", bytes.NewReader(ruleJSON))
+	req2.Header.Set("Authorization", authHeader())
+	req2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req2)
+
+	var createdRule watchlist.Rule
+	json.NewDecoder(w2.Body).Decode(&createdRule)
+
+	// Update the rule
+	updatedRule := watchlist.Rule{Executable: "/usr/bin/cat", Decision: "deny"}
+	updatedJSON, _ := json.Marshal(updatedRule)
+	req3 := httptest.NewRequest(http.MethodPut, "/api/watchlist/rules/"+createdRule.ID, bytes.NewReader(updatedJSON))
+	req3.Header.Set("Authorization", authHeader())
+	req3.Header.Set("Content-Type", "application/json")
+	w3 := httptest.NewRecorder()
+	handler.ServeHTTP(w3, req3)
+
+	if w3.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w3.Code, w3.Body.String())
+	}
+}
+
+func TestRemoveRule(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	// Add entry + rule
+	entry := watchlist.WatchlistEntry{Path: "/etc/passwd"}
+	bodyJSON, _ := json.Marshal(entry)
+	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	var created watchlist.WatchlistEntry
+	json.NewDecoder(w.Body).Decode(&created)
+
+	rule := watchlist.Rule{Executable: "/usr/bin/cat", Decision: "deny"}
+	ruleJSON, _ := json.Marshal(rule)
+	req2 := httptest.NewRequest(http.MethodPost, "/api/watchlist/files/"+created.ID+"/rules", bytes.NewReader(ruleJSON))
+	req2.Header.Set("Authorization", authHeader())
+	req2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req2)
+
+	var createdRule watchlist.Rule
+	json.NewDecoder(w2.Body).Decode(&createdRule)
+
+	// Remove the rule
+	req3 := httptest.NewRequest(http.MethodDelete, "/api/watchlist/rules/"+createdRule.ID, nil)
+	req3.Header.Set("Authorization", authHeader())
+	w3 := httptest.NewRecorder()
+	handler.ServeHTTP(w3, req3)
+
+	if w3.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w3.Code, w3.Body.String())
+	}
+}
+
+// --- Event tests ---
+
+func TestListEvents(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+	req.Header.Set("Authorization", authHeader())
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+
+	var result []events.Event
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatalf("failed to decode: %v", err)
+	}
+
+	if result == nil {
+		t.Error("expected empty array, not null")
+	}
+}
+
+func TestListTaint(t *testing.T) {
+	snapshot := func() taint.State {
+		return taint.State{
+			LiveProcesses: map[uint32]taint.LiveProcess{
+				100: {
+					PID:           100,
+					UID:           0,
+					Username:      "root",
+					UserKind:      "root",
+					Executable:    "/usr/bin/aws",
+					ProviderTags:  []string{"aws"},
+					TaintReason:   "read ~/.aws/credentials",
+					FirstSeenAt:   time.Unix(1710000000, 0).UTC(),
+					LastUpdatedAt: time.Unix(1710000001, 0).UTC(),
+				},
+			},
+			DerivedFiles: map[string]taint.DerivedFile{
+				"/tmp/export.txt": {
+					Path:              "/tmp/export.txt",
+					ProviderTags:      []string{"aws"},
+					CreatedByPID:      100,
+					CreatedByUID:      0,
+					CreatedByUsername: "root",
+					CreatedByUserKind: "root",
+					CreatedAt:         time.Unix(1710000002, 0).UTC(),
+					TaintReason:       "created by tainted pid 100",
+				},
+			},
+		}
+	}
+	srv, _ := setupTestServerWithHooks(t, nil, nil, snapshot, nil)
+	handler := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/taint", nil)
+	req.Header.Set("Authorization", authHeader())
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+
+	var result taint.State
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if len(result.LiveProcesses) != 1 {
+		t.Fatalf("expected 1 live process, got %d", len(result.LiveProcesses))
+	}
+	if len(result.DerivedFiles) != 1 {
+		t.Fatalf("expected 1 derived file, got %d", len(result.DerivedFiles))
+	}
+	if got := result.LiveProcesses[100].Username; got != "root" {
+		t.Fatalf("live process username = %q, want %q", got, "root")
+	}
+	if got := result.LiveProcesses[100].UserKind; got != "root" {
+		t.Fatalf("live process user kind = %q, want %q", got, "root")
+	}
+	if got := result.DerivedFiles["/tmp/export.txt"].CreatedByUsername; got != "root" {
+		t.Fatalf("derived file username = %q, want %q", got, "root")
+	}
+}
+
+func TestListEventsIncludesUserIdentity(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	event := events.Event{
+		Executable: "/usr/bin/curl",
+		PID:        123,
+		UID:        0,
+		Username:   "root",
+		UserKind:   "root",
+		FilePath:   "/etc/shadow",
+		Decision:   "allowed",
+	}
+	srv.processor.RecordEvent(event)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+	req.Header.Set("Authorization", authHeader())
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+
+	var result []events.Event
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if len(result) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(result))
+	}
+	if result[0].Username != "root" || result[0].UserKind != "root" {
+		t.Fatalf("event actor = (%q,%q), want (%q,%q)", result[0].Username, result[0].UserKind, "root", "root")
+	}
+}
+
+// --- Prompt tests ---
+
+func TestRespondToPrompt(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	// Create an event/prompt via processor
+	e := events.Event{
+		Executable: "/usr/bin/vim",
+		FilePath:   "/etc/hosts",
+		Comm:       "vim",
+		Decision:   "denied",
+	}
+	srv.processor.HandleEvent(e)
+
+	// Get pending prompts
+	req := httptest.NewRequest(http.MethodGet, "/api/prompts", nil)
+	req.Header.Set("Authorization", authHeader())
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("list prompts: expected 200, got %d", w.Code)
+	}
+
+	var prompts []events.Prompt
+	if err := json.NewDecoder(w.Body).Decode(&prompts); err != nil {
+		t.Fatalf("decode prompts: %v", err)
+	}
+
+	if len(prompts) == 0 {
+		t.Fatal("expected at least 1 prompt")
+	}
+
+	promptID := prompts[0].ID
+
+	// Respond to the prompt
+	decision := map[string]string{"decision": "allow"}
+	decisionJSON, _ := json.Marshal(decision)
+
+	req2 := httptest.NewRequest(http.MethodPost,
+		"/api/prompts/"+promptID+"/respond",
+		bytes.NewReader(decisionJSON))
+	req2.Header.Set("Authorization", authHeader())
+	req2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req2)
+
+	if w2.Code != http.StatusOK {
+		t.Fatalf("respond: expected 200, got %d: %s", w2.Code, w2.Body.String())
+	}
+}
+
+func TestServerRespondToPromptDecisionIsIdempotent(t *testing.T) {
+	var applyCalls int
+	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+		applyCalls++
+	}, nil, nil, nil)
+
+	srv.processor.HandleEvent(events.Event{
+		Executable: "/usr/bin/vim",
+		FilePath:   "/etc/hosts",
+		Comm:       "vim",
+		Decision:   "denied",
+	})
+
+	prompts := srv.processor.PendingPrompts()
+	if len(prompts) != 1 {
+		t.Fatalf("pending prompts = %d, want 1", len(prompts))
+	}
+
+	if err := srv.RespondToPromptDecision(prompts[0].ID, "allow"); err != nil {
+		t.Fatalf("first RespondToPromptDecision() error: %v", err)
+	}
+	if err := srv.RespondToPromptDecision(prompts[0].ID, "deny"); err != nil {
+		t.Fatalf("second RespondToPromptDecision() error: %v", err)
+	}
+
+	// The first "allow" should have created a rule; the second call should be ignored
+	// because the prompt is already marked responded.
+	if applyCalls != 1 {
+		t.Fatalf("apply callback calls = %d, want 1", applyCalls)
+	}
+
+	prompt, ok := srv.processor.GetPrompt(prompts[0].ID)
+	if !ok {
+		t.Fatal("expected prompt to remain readable after response")
+	}
+	if !prompt.Responded {
+		t.Fatal("expected prompt to be marked responded")
+	}
+	if prompt.Event.Decision != "allow" {
+		t.Fatalf("prompt decision = %q, want %q", prompt.Event.Decision, "allow")
+	}
+}
+
+func TestUnauthorizedRequest(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+	// No Authorization header
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", w.Code)
+	}
+}
+
+func TestListPromptsEmpty(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/prompts", nil)
+	req.Header.Set("Authorization", authHeader())
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", w.Code)
+	}
+
+	var result []events.Prompt
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatalf("failed to decode: %v", err)
+	}
+
+	if result == nil {
+		t.Error("expected empty array, not null")
+	}
+}
+
+// --- Settings tests ---
+
+func TestListSettings(t *testing.T) {
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+	req.Header.Set("Authorization", authHeader())
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var result struct {
+		Watchlist     watchlist.Watchlist `json:"watchlist"`
+		WatchlistText string             `json:"watchlist_text"`
+	}
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+
+	// The default watchlist should have some files and network entries
+	if len(result.Watchlist.Files) == 0 {
+		t.Error("expected default watchlist to have file entries")
+	}
+	if result.WatchlistText == "" {
+		t.Fatal("expected watchlist_text in settings response")
+	}
+}
+
+func TestUpdateSettingsPersistsWatchlistAndReloads(t *testing.T) {
+	var applied watchlist.Watchlist
+	var calls int
+
+	srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
+		applied = wl
+		calls++
+		return nil
+	}, nil, nil)
+	handler := srv.Handler()
+
+	body := map[string]any{
+		"watchlist_text": "files:\n  - path: \"~/.ssh/*\"\n  - path: \"~/**/.env\"\nnetwork:\n  - destination: \"github.com:443\"\n",
+	}
+	bodyJSON, _ := json.Marshal(body)
+
+	req := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	if calls != 1 {
+		t.Fatalf("watchlist callback calls = %d, want 1", calls)
+	}
+	if len(applied.Files) != 2 {
+		t.Fatalf("applied watchlist files = %d, want 2", len(applied.Files))
+	}
+	if len(applied.Network) != 1 {
+		t.Fatalf("applied watchlist network = %d, want 1", len(applied.Network))
+	}
+}
+
+func TestRespondToPromptRejectsAllowOnce(t *testing.T) {
+	var appliedRule *watchlist.Rule
+	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+		appliedRule = &r
+	}, nil, nil, nil)
+	handler := srv.Handler()
+
+	// Trigger a prompt
+	e := events.Event{
+		Executable: "/usr/bin/cat",
+		FilePath:   "/tmp/secret",
+		Comm:       "cat",
+		Decision:   "denied",
+	}
+	srv.processor.HandleEvent(e)
+
+	prompts := srv.processor.PendingPrompts()
+	if len(prompts) == 0 {
+		t.Fatal("expected prompt")
+	}
+	promptID := prompts[0].ID
+
+	decision := map[string]string{"decision": "allow_once"}
+	decisionJSON, _ := json.Marshal(decision)
+
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/prompts/"+promptID+"/respond",
+		bytes.NewReader(decisionJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+
+	if appliedRule != nil {
+		t.Fatal("expected onRuleApply callback to not be called")
+	}
+
+	pending := srv.processor.PendingPrompts()
+	if len(pending) != 1 {
+		t.Fatalf("pending prompts = %d, want 1", len(pending))
+	}
+	if pending[0].Event.Decision != "denied" {
+		t.Fatalf("prompt decision = %q, want denied", pending[0].Event.Decision)
+	}
+}
+
+func TestRespondToNetworkPromptCreatesNetworkRule(t *testing.T) {
+	var appliedRule *watchlist.Rule
+	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+		appliedRule = &r
+	}, nil, nil, nil)
+	handler := srv.Handler()
+
+	srv.processor.HandleEvent(events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/usr/bin/curl",
+		DestinationIP:   "8.8.8.8",
+		DestinationPort: 443,
+		Comm:            "curl",
+		Decision:        "denied",
+	})
+
+	prompts := srv.processor.PendingPrompts()
+	if len(prompts) == 0 {
+		t.Fatal("expected network prompt")
+	}
+
+	decisionJSON, _ := json.Marshal(map[string]string{"decision": "allow"})
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/prompts/"+prompts[0].ID+"/respond",
+		bytes.NewReader(decisionJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if appliedRule == nil {
+		t.Fatal("expected onRuleApply callback")
+	}
+	if appliedRule.Decision != "allow" {
+		t.Fatalf("decision = %q, want %q", appliedRule.Decision, "allow")
+	}
+}
+
+func TestRespondToNetworkPromptPrefersDestinationHost(t *testing.T) {
+	var appliedRule *watchlist.Rule
+	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+		appliedRule = &r
+	}, nil, nil, nil)
+	handler := srv.Handler()
+
+	srv.processor.HandleEvent(events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/usr/bin/curl",
+		DestinationHost: "api.openai.com",
+		DestinationIP:   "8.8.8.8",
+		DestinationPort: 443,
+		Comm:            "curl",
+		Decision:        "denied",
+	})
+
+	prompts := srv.processor.PendingPrompts()
+	if len(prompts) == 0 {
+		t.Fatal("expected network prompt")
+	}
+
+	decisionJSON, _ := json.Marshal(map[string]string{"decision": "allow"})
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/prompts/"+prompts[0].ID+"/respond",
+		bytes.NewReader(decisionJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if appliedRule == nil {
+		t.Fatal("expected onRuleApply callback")
+	}
+	if appliedRule.Executable != "/usr/bin/curl" {
+		t.Fatalf("executable = %q, want %q", appliedRule.Executable, "/usr/bin/curl")
+	}
+}
+
+// --- Event action tests ---
+
+func TestAcknowledgeDeniedEventMarksItReviewed(t *testing.T) {
+	var updated events.Event
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, func(e events.Event) {
+		updated = e
+	})
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:       events.FileAccess,
+		Executable: "/usr/bin/cat",
+		FilePath:   "/tmp/secret",
+		Decision:   "denied",
+		Comm:       "cat",
+	})
+	if !ok {
+		t.Fatal("expected denied event")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/ack", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	stored, ok := srv.processor.GetEvent(recorded.ID)
+	if !ok {
+		t.Fatal("expected updated event")
+	}
+	if stored.NeedsReview {
+		t.Fatal("expected acknowledged event to leave review queue")
+	}
+	if stored.ReviewAction != "ack" {
+		t.Fatalf("review action = %q, want %q", stored.ReviewAction, "ack")
+	}
+	if updated.ID != recorded.ID || updated.ReviewAction != "ack" {
+		t.Fatalf("updated event = %+v, want ack update for %q", updated, recorded.ID)
+	}
+}
+
+func TestSilenceDeniedEventPersistsExactSilenceRule(t *testing.T) {
+	srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:       events.FileAccess,
+		Executable: "/usr/bin/cat",
+		FilePath:   "/tmp/secret",
+		Decision:   "denied",
+		Comm:       "cat",
+	})
+	if !ok {
+		t.Fatal("expected denied event")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/silence", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	silenceStore, err := review.NewStore(fmt.Sprintf("%s/event-silences.json", dir))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	if !silenceStore.IsSilenced("/usr/bin/cat", "file", "/tmp/secret") {
+		t.Fatal("expected exact silence rule to be persisted")
+	}
+}
+
+func TestListMutedAlertsReturnsPersistedRules(t *testing.T) {
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	first, err := srv.silences.AddExact("/usr/bin/curl", "network", "api.openai.com:443")
+	if err != nil {
+		t.Fatalf("AddExact(first) error: %v", err)
+	}
+	second, err := srv.silences.AddExact("/usr/bin/git", "file", "/tmp/secret")
+	if err != nil {
+		t.Fatalf("AddExact(second) error: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/muted-alerts", nil)
+	req.Header.Set("Authorization", authHeader())
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var got []review.SilenceRule
+	if err := json.NewDecoder(w.Body).Decode(&got); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("muted alerts length = %d, want 2", len(got))
+	}
+	if got[0].ID != first.ID || got[0].Executable != first.Executable {
+		t.Fatalf("first muted alert = %+v, want %+v", got[0], first)
+	}
+	if got[0].ResourceType != first.ResourceType || got[0].ResourceValue != first.ResourceValue {
+		t.Fatalf("first muted alert resource = (%q,%q), want (%q,%q)", got[0].ResourceType, got[0].ResourceValue, first.ResourceType, first.ResourceValue)
+	}
+	if got[1].ID != second.ID || got[1].Executable != second.Executable {
+		t.Fatalf("second muted alert = %+v, want %+v", got[1], second)
+	}
+}
+
+func TestDeleteMutedAlertRemovesRule(t *testing.T) {
+	srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	rule, err := srv.silences.AddExact("/usr/bin/curl", "network", "api.openai.com:443")
+	if err != nil {
+		t.Fatalf("AddExact() error: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/muted-alerts?id="+rule.ID, nil)
+	req.Header.Set("Authorization", authHeader())
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	reloaded, err := review.NewStore(fmt.Sprintf("%s/event-silences.json", dir))
+	if err != nil {
+		t.Fatalf("reload NewStore() error: %v", err)
+	}
+	if got := reloaded.List(); len(got) != 0 {
+		t.Fatalf("reloaded muted alerts = %d, want 0", len(got))
+	}
+}
+
+func TestAllowDeniedEventCreatesAllowRuleAndMarksReviewed(t *testing.T) {
+	var appliedRule *watchlist.Rule
+	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+		appliedRule = &r
+	}, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/usr/bin/curl",
+		DestinationHost: "api.openai.com",
+		DestinationIP:   "8.8.8.8",
+		DestinationPort: 443,
+		Decision:        "denied",
+		Comm:            "curl",
+	})
+	if !ok {
+		t.Fatal("expected denied event")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/allow", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if appliedRule == nil {
+		t.Fatal("expected onRuleApply callback")
+	}
+	if appliedRule.Decision != "allow" {
+		t.Fatalf("decision = %q, want %q", appliedRule.Decision, "allow")
+	}
+	stored, ok := srv.processor.GetEvent(recorded.ID)
+	if !ok {
+		t.Fatal("expected updated event")
+	}
+	if stored.NeedsReview {
+		t.Fatal("expected allowed-future event to leave review queue")
+	}
+	if stored.ReviewAction != "allow_future" {
+		t.Fatalf("review action = %q, want %q", stored.ReviewAction, "allow_future")
+	}
+}
+
+func TestAllowEventCreatesAllowRuleForNonDeniedEvent(t *testing.T) {
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/usr/bin/curl",
+		DestinationHost: "api.openai.com",
+		DestinationIP:   "104.18.33.45",
+		DestinationPort: 443,
+		Decision:        "allowed",
+		Comm:            "curl",
+	})
+	if !ok {
+		t.Fatal("expected event to be recorded")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/allow", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Verify a rule was created in the watchlist store
+	wl := srv.store.Get()
+	found := false
+	for _, entry := range wl.Network {
+		for _, r := range entry.Rules {
+			if r.Executable == "/usr/bin/curl" && r.Decision == "allow" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected allow rule to be created in watchlist store")
+	}
+
+	stored, ok := srv.processor.GetEvent(recorded.ID)
+	if !ok {
+		t.Fatal("expected event to remain recorded")
+	}
+	if stored.NeedsReview {
+		t.Fatal("expected non-denied event to remain out of review")
+	}
+	if stored.ReviewAction != "" {
+		t.Fatalf("review action = %q, want empty", stored.ReviewAction)
+	}
+}
+
+func TestSilenceEventPersistsExactSilenceRuleForNonDeniedEvent(t *testing.T) {
+	srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/usr/bin/curl",
+		DestinationHost: "api.openai.com",
+		DestinationIP:   "104.18.33.45",
+		DestinationPort: 443,
+		Decision:        "allowed",
+		Comm:            "curl",
+	})
+	if !ok {
+		t.Fatal("expected event to be recorded")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/silence", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	reloaded, err := review.NewStore(fmt.Sprintf("%s/event-silences.json", dir))
+	if err != nil {
+		t.Fatalf("reload NewStore() error: %v", err)
+	}
+	if !reloaded.IsSilenced("/usr/bin/curl", "network", "api.openai.com:443") {
+		t.Fatal("expected exact silence rule to be persisted")
+	}
+	stored, ok := srv.processor.GetEvent(recorded.ID)
+	if !ok {
+		t.Fatal("expected event to remain recorded")
+	}
+	if stored.ReviewAction != "" {
+		t.Fatalf("review action = %q, want empty", stored.ReviewAction)
+	}
+}
+
+func TestApproveDeniedNetworkEventCreatesAllowRule(t *testing.T) {
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/usr/bin/nc",
+		DestinationHost: "platform.openai.com",
+		DestinationIP:   "104.18.33.45",
+		DestinationPort: 443,
+		Decision:        "denied",
+		Comm:            "nc",
+	})
+	if !ok {
+		t.Fatal("expected denied event to be recorded")
+	}
+
+	bodyJSON, _ := json.Marshal(map[string]string{"mode": "temporary"})
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/events/"+recorded.ID+"/approve",
+		bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Verify a rule was created
+	wl := srv.store.Get()
+	found := false
+	for _, entry := range wl.Network {
+		for _, r := range entry.Rules {
+			if r.Executable == "/usr/bin/nc" && r.Decision == "allow" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected allow rule to be created in watchlist")
+	}
+}
+
+func TestApproveDeniedNetworkEventUsesIPWhenHostUnknown(t *testing.T) {
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/usr/bin/nc",
+		DestinationIP:   "104.18.33.45",
+		DestinationPort: 443,
+		Decision:        "denied",
+		Comm:            "nc",
+	})
+	if !ok {
+		t.Fatal("expected denied event to be recorded")
+	}
+
+	bodyJSON, _ := json.Marshal(map[string]string{"mode": "permanent"})
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/events/"+recorded.ID+"/approve",
+		bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Verify the network entry uses the IP since no host was provided
+	wl := srv.store.Get()
+	found := false
+	for _, entry := range wl.Network {
+		if entry.Destination == "104.18.33.45:443" {
+			for _, r := range entry.Rules {
+				if r.Executable == "/usr/bin/nc" && r.Decision == "allow" {
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected allow rule on IP-based entry")
+	}
+}
+
+func TestApproveDeniedFileEventCreatesAllowRule(t *testing.T) {
+	var appliedWatchlist watchlist.Watchlist
+	srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
+		appliedWatchlist = wl
+		return nil
+	}, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:       events.FileAccess,
+		Executable: "/usr/bin/cat",
+		FilePath:   "/tmp/secret",
+		Decision:   "denied",
+		Comm:       "cat",
+	})
+	if !ok {
+		t.Fatal("expected denied event to be recorded")
+	}
+
+	bodyJSON, _ := json.Marshal(map[string]string{"mode": "temporary"})
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/events/"+recorded.ID+"/approve",
+		bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Verify the rule exists in the applied watchlist
+	found := false
+	for _, entry := range appliedWatchlist.Files {
+		if entry.Path == "/tmp/secret" {
+			for _, r := range entry.Rules {
+				if r.Executable == "/usr/bin/cat" && r.Decision == "allow" {
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("expected allow rule for /tmp/secret in applied watchlist")
+	}
+}
+
+// --- Block future requests tests ---
+
+func TestBlockFutureRequestsCreatesFileDenyRule(t *testing.T) {
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:       events.FileAccess,
+		Executable: "/usr/bin/cat",
+		FilePath:   "/tmp/secret",
+		Decision:   "allowed",
+		Comm:       "cat",
+	})
+	if !ok {
+		t.Fatal("expected event to be recorded")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var returned watchlist.Rule
+	if err := json.NewDecoder(w.Body).Decode(&returned); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if returned.Decision != "deny" {
+		t.Fatalf("decision = %q, want deny", returned.Decision)
+	}
+	if returned.Executable != "/usr/bin/cat" {
+		t.Fatalf("executable = %q, want %q", returned.Executable, "/usr/bin/cat")
+	}
+}
+
+func TestBlockFutureRequestsMarksDeniedReviewEventReviewed(t *testing.T) {
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:       events.FileAccess,
+		Executable: "/usr/bin/cat",
+		FilePath:   "/tmp/secret",
+		Decision:   "denied",
+		Comm:       "cat",
+	})
+	if !ok {
+		t.Fatal("expected denied event to be recorded")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	stored, ok := srv.processor.GetEvent(recorded.ID)
+	if !ok {
+		t.Fatal("expected updated event")
+	}
+	if stored.NeedsReview {
+		t.Fatal("expected blocked event to leave review queue")
+	}
+	if stored.ReviewAction != "deny_future" {
+		t.Fatalf("review action = %q, want %q", stored.ReviewAction, "deny_future")
+	}
+}
+
+func TestBlockFutureRequestsCreatesNetworkDenyRule(t *testing.T) {
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/usr/bin/curl",
+		DestinationHost: "api.openai.com",
+		DestinationIP:   "104.18.33.45",
+		DestinationPort: 443,
+		Decision:        "allowed",
+		Comm:            "curl",
+	})
+	if !ok {
+		t.Fatal("expected event to be recorded")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var returned watchlist.Rule
+	if err := json.NewDecoder(w.Body).Decode(&returned); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if returned.Decision != "deny" {
+		t.Fatalf("decision = %q, want deny", returned.Decision)
+	}
+}
+
+func TestBlockFutureRequestsResolvesExecutableFromCommandWhenMissing(t *testing.T) {
+	expectedExecutable, err := exec.LookPath("cat")
+	if err != nil {
+		t.Skipf("exec.LookPath(cat): %v", err)
+	}
+
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:     events.FileAccess,
+		PID:      0,
+		FilePath: "/tmp/secret",
+		Decision: "allowed",
+		Comm:     "cat",
+	})
+	if !ok {
+		t.Fatal("expected event to be recorded")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var returned watchlist.Rule
+	if err := json.NewDecoder(w.Body).Decode(&returned); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if returned.Executable != expectedExecutable {
+		t.Fatalf("executable = %q, want %q", returned.Executable, expectedExecutable)
+	}
+}
+
+func TestRespondToPromptResolvesExecutableFromCommandWhenMissing(t *testing.T) {
+	expectedExecutable, err := exec.LookPath("cat")
+	if err != nil {
+		t.Skipf("exec.LookPath(cat): %v", err)
+	}
+
+	var appliedRule *watchlist.Rule
+	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+		appliedRule = &r
+	}, nil, nil, nil)
+	handler := srv.Handler()
+
+	srv.processor.HandleEvent(events.Event{
+		Type:     events.FileAccess,
+		PID:      0,
+		FilePath: "/tmp/secret",
+		Comm:     "cat",
+		Decision: "denied",
+	})
+
+	prompts := srv.processor.PendingPrompts()
+	if len(prompts) != 1 {
+		t.Fatalf("expected 1 prompt, got %d", len(prompts))
+	}
+
+	decisionJSON, _ := json.Marshal(map[string]string{"decision": "deny"})
+	req := httptest.NewRequest(http.MethodPost,
+		"/api/prompts/"+prompts[0].ID+"/respond",
+		bytes.NewReader(decisionJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+
+	if appliedRule == nil {
+		t.Fatal("expected onRuleApply callback")
+	}
+	if appliedRule.Executable != expectedExecutable {
+		t.Fatalf("executable = %q, want %q", appliedRule.Executable, expectedExecutable)
+	}
+}

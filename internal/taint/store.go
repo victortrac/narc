@@ -1,0 +1,134 @@
+package taint
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/victortrac/auditor/internal/userctx"
+)
+
+// Store is a JSON-backed taint state store.
+type Store struct {
+	mu   sync.Mutex
+	path string
+}
+
+// NewStore returns a taint state store for path.
+func NewStore(path string) (*Store, error) {
+	return &Store{path: path}, nil
+}
+
+// Path returns the configured persistence path.
+func (s *Store) Path() string {
+	return s.path
+}
+
+// Load returns the saved taint state, or an empty initialized state if missing.
+func (s *Store) Load() (State, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.loadLocked()
+}
+
+// Save writes state to disk atomically.
+func (s *Store) Save(state State) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.saveLocked(normalizeState(state))
+}
+
+// RestoreForBoot loads state and rewrites it for the supplied boot ID.
+// Live process state is preserved only when the boot ID matches.
+func (s *Store) RestoreForBoot(bootID string) (State, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	state, err := s.loadLocked()
+	if err != nil {
+		return State{}, err
+	}
+
+	state = normalizeState(state)
+	if state.BootID != "" && state.BootID != bootID {
+		for _, proc := range state.LiveProcesses {
+			state.HistoricalProcesses = append(state.HistoricalProcesses, HistoricalProcess{
+				PID:           proc.PID,
+				UID:           proc.UID,
+				Username:      proc.Username,
+				UserKind:      proc.UserKind,
+				Executable:    proc.Executable,
+				ProviderTags:  cloneStrings(proc.ProviderTags),
+				TaintReason:   proc.TaintReason,
+				FirstSeenAt:   proc.FirstSeenAt,
+				LastUpdatedAt: proc.LastUpdatedAt,
+			})
+		}
+		state.LiveProcesses = make(map[uint32]LiveProcess)
+	}
+	state.BootID = bootID
+
+	if err := s.saveLocked(state); err != nil {
+		return State{}, err
+	}
+	return state, nil
+}
+
+func (s *Store) loadLocked() (State, error) {
+	data, err := os.ReadFile(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return zeroState(), nil
+	}
+	if err != nil {
+		return State{}, err
+	}
+
+	var state State
+	if err := json.Unmarshal(data, &state); err != nil {
+		return State{}, err
+	}
+	return normalizeState(state), nil
+}
+
+func (s *Store) saveLocked(state State) error {
+	if err := userctx.EnsureDirOwned(filepath.Dir(s.path), 0755); err != nil {
+		return err
+	}
+
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	return userctx.WriteFileOwnedAtomic(s.path, data, 0644, ".taint-state-*.tmp")
+}
+
+func zeroState() State {
+	return State{
+		LiveProcesses: make(map[uint32]LiveProcess),
+		DerivedFiles:  make(map[string]DerivedFile),
+	}
+}
+
+func normalizeState(state State) State {
+	if state.LiveProcesses == nil {
+		state.LiveProcesses = make(map[uint32]LiveProcess)
+	}
+	if state.DerivedFiles == nil {
+		state.DerivedFiles = make(map[string]DerivedFile)
+	}
+	return state
+}
+
+func cloneStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	cloned := make([]string, len(values))
+	copy(cloned, values)
+	return cloned
+}

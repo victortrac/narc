@@ -1,0 +1,270 @@
+package web
+
+import (
+	"regexp"
+	"strings"
+	"testing"
+)
+
+func readStaticFile(t *testing.T, name string) string {
+	t.Helper()
+
+	data, err := StaticFiles.ReadFile(name)
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+
+	return string(data)
+}
+
+func TestIndexHTMLUsesSinglePageCommandCenterShell(t *testing.T) {
+	html := readStaticFile(t, "static/index.html")
+
+	if strings.Contains(html, `id="sidebar"`) {
+		t.Fatalf("expected routed sidebar shell to be removed")
+	}
+	if strings.Contains(html, `data-page="dashboard"`) || strings.Contains(html, `data-page="settings"`) {
+		t.Fatalf("expected top-level routed pages to be removed")
+	}
+
+	required := []string{
+		`id="command-center"`,
+		`id="workspace-pane"`,
+		`id="live-log-pane"`,
+		`data-mode="policies"`,
+		`data-mode="audit"`,
+	}
+	for _, marker := range required {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in command-center shell", marker)
+		}
+	}
+	if strings.Contains(html, `data-mode="watchlist"`) {
+		t.Fatalf("expected standalone watchlist mode to be removed")
+	}
+}
+
+func TestIndexHTMLIntegratesMutedAlertsIntoWatchlistWorkspace(t *testing.T) {
+	html := readStaticFile(t, "static/index.html")
+
+	if !strings.Contains(html, `id="muted-alerts-panel"`) {
+		t.Fatalf("expected muted alerts panel inside the watchlist workspace")
+	}
+	if !strings.Contains(html, `Unsilence`) {
+		t.Fatalf("expected muted alert unsilence action label")
+	}
+	if !strings.Contains(html, `~/.config/auditor/watchlist.yaml`) {
+		t.Fatalf("expected watchlist YAML persistence path to be visible")
+	}
+}
+
+func TestIndexHTMLUsesWatchlistAccordionAndRawTabs(t *testing.T) {
+	html := readStaticFile(t, "static/index.html")
+
+	for _, marker := range []string{
+		`data-rules-view="watchlist"`,
+		`data-rules-view="raw"`,
+		`id="wl-accordion"`,
+		`id="watchlist-form"`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in the watchlist rules library", marker)
+		}
+	}
+
+	// Old policy/graphical tabs should be gone
+	for _, removed := range []string{
+		`data-rules-view="policies"`,
+		`data-rules-view="graphical"`,
+		`id="policies-table"`,
+		`id="btn-new-policy"`,
+		`id="policy-editor-panel"`,
+	} {
+		if strings.Contains(html, removed) {
+			t.Fatalf("expected old policy element %q to be removed", removed)
+		}
+	}
+}
+
+func TestIndexHTMLKeepsHistoricalAuditMode(t *testing.T) {
+	html := readStaticFile(t, "static/index.html")
+
+	if !strings.Contains(html, `Audit Search`) {
+		t.Fatalf("expected audit search workspace mode")
+	}
+	if !strings.Contains(html, `id="audit-table"`) {
+		t.Fatalf("expected dedicated audit table markup")
+	}
+}
+
+func TestAppJSUsesFragmentBootstrapTokenAndWorkspaceModes(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	if strings.Contains(js, "window.location.search") {
+		t.Fatalf("expected bootstrap token parsing to stop reading query strings")
+	}
+	if !strings.Contains(js, "history.replaceState") {
+		t.Fatalf("expected fragment bootstrap cleanup via history.replaceState")
+	}
+	if !strings.Contains(js, "#token=") {
+		t.Fatalf("expected token bootstrap guidance in app.js")
+	}
+	if !strings.Contains(js, "setActiveMode") {
+		t.Fatalf("expected workspace mode switching support")
+	}
+	if !strings.Contains(js, "type: 'auth'") || !strings.Contains(js, "token: TOKEN") {
+		t.Fatalf("expected websocket auth handshake to remain explicit")
+	}
+}
+
+func TestAppJSPersistsBootstrapTokenAcrossRefresh(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	if !strings.Contains(js, "sessionStorage") {
+		t.Fatalf("expected bootstrap token to persist in sessionStorage for refreshes")
+	}
+	if !strings.Contains(js, "removeItem") {
+		t.Fatalf("expected bootstrap token persistence to clear stale session storage when missing")
+	}
+}
+
+func TestAppJSSupportsMutedAlertLoadingAndUnsilence(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	if !strings.Contains(js, "/api/muted-alerts") {
+		t.Fatalf("expected muted-alert API usage in app.js")
+	}
+	if !strings.Contains(js, "unsilenceMutedAlert") {
+		t.Fatalf("expected unsilence action handler in app.js")
+	}
+}
+
+func TestAppJSSupportsWatchlistAccordionAndRawView(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		"setRulesView",
+		"renderWatchlistAccordion",
+		"wl-accordion",
+		"watchlist_text",
+		"/api/watchlist/",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for watchlist accordion UI", marker)
+		}
+	}
+
+	// Old policy-specific functions should be removed
+	for _, removed := range []string{
+		"allPolicies",
+		"renderPoliciesTable",
+		"editPolicy",
+		"deletePolicy",
+		"undoDeletePolicy",
+		"togglePolicy",
+		"pendingPolicyDeletes",
+	} {
+		if strings.Contains(js, removed) {
+			t.Fatalf("expected old policy function %q to be removed from app.js", removed)
+		}
+	}
+}
+
+func TestAppJSRefreshesRulesDataOnExternalEventUpdates(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	pattern := regexp.MustCompile(`msg\.type === 'event_update'[\s\S]{0,300}refreshRulesData\(\)`)
+	if !pattern.MatchString(js) {
+		t.Fatalf("expected event_update websocket messages to refresh the rules data")
+	}
+}
+
+func TestAppJSRendersLiveRowAllowAndDenyActions(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, label := range []string{"Allow Future", "Deny Future", "Mute Alert"} {
+		if !strings.Contains(js, label) {
+			t.Fatalf("expected live row action label %q", label)
+		}
+	}
+	if !strings.Contains(js, "deny_future") {
+		t.Fatalf("expected reviewed deny state handling in app.js")
+	}
+}
+
+func TestAppJSMuteAlertActionIsLimitedToDeniedReviewRows(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	if strings.Count(js, "renderPillButton('Mute Alert'") != 1 {
+		t.Fatalf("expected mute alert action to be rendered in exactly one live-row path")
+	}
+}
+
+func TestAppJSHidesRedundantFutureActionForDeniedReviewRows(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	patterns := []*regexp.Regexp{
+		regexp.MustCompile(`event\.needs_review && decisionLabel\(event\.decision\) === 'deny'[\s\S]*stateValue\.kind !== 'allow'[\s\S]*renderPillButton\('Allow Future'`),
+		regexp.MustCompile(`event\.needs_review && decisionLabel\(event\.decision\) === 'deny'[\s\S]*stateValue\.kind !== 'deny'[\s\S]*renderPillButton\('Deny Future'`),
+	}
+
+	for _, pattern := range patterns {
+		if !pattern.MatchString(js) {
+			t.Fatalf("expected denied review rows to hide redundant future action: %s", pattern.String())
+		}
+	}
+}
+
+func TestStyleCSSKeepsHiddenViewsHiddenAndUsesSplitShell(t *testing.T) {
+	css := readStaticFile(t, "static/style.css")
+
+	if !strings.Contains(css, "[hidden]") || !strings.Contains(css, "display: none") {
+		t.Fatalf("expected explicit hidden-state rule in style.css")
+	}
+	if !strings.Contains(css, "#command-center") {
+		t.Fatalf("expected command-center shell styling")
+	}
+	if !strings.Contains(css, "#live-log-pane") {
+		t.Fatalf("expected persistent live log pane styling")
+	}
+	if !strings.Contains(css, "grid-template-rows: minmax(0, 1fr) minmax(220px, 280px);") {
+		t.Fatalf("expected top workspace plus capped bottom log split")
+	}
+}
+
+func TestStyleCSSUsesTerminalLikeLiveLogPresentation(t *testing.T) {
+	css := readStaticFile(t, "static/style.css")
+
+	if !strings.Contains(css, ".live-log-row") {
+		t.Fatalf("expected live log row styling")
+	}
+	if !strings.Contains(css, "font-family: var(--font-mono);") {
+		t.Fatalf("expected monospaced live log presentation")
+	}
+	if !strings.Contains(css, ".event-action-pill") {
+		t.Fatalf("expected compact live row action pill styling")
+	}
+}
+
+func TestStyleCSSIncludesWatchlistAccordionStyles(t *testing.T) {
+	css := readStaticFile(t, "static/style.css")
+
+	for _, marker := range []string{
+		".wl-section-header",
+		".wl-entry-row",
+		".wl-rules-panel",
+		".wl-rule-card",
+		`data-section="files"`,
+		`data-section="network"`,
+		`data-section="executables"`,
+		"#58a6ff",
+		"#bc8cff",
+		"#d29922",
+		"#3fb950",
+		"#f85149",
+	} {
+		if !strings.Contains(css, marker) {
+			t.Fatalf("expected watchlist accordion CSS marker %q", marker)
+		}
+	}
+}

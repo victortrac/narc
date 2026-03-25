@@ -1,0 +1,483 @@
+//go:build ignore
+
+#include "vmlinux.h"
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+#include <bpf/bpf_core_read.h>
+
+char LICENSE[] SEC("license") = "GPL";
+
+#define EPERM 1
+#define AF_INET 2
+#define AF_INET6 10
+#define O_CREAT 0100
+
+#define DECISION_ALLOW 1
+#define DECISION_DENY  2
+
+struct inode_key {
+    __u32 dev;
+    __u64 inode;
+};
+
+struct policy_key {
+    __u64 pid_tgid;
+    __u32 dev;
+    __u64 inode;
+};
+
+struct network_policy_key {
+    __u32 tgid;
+    __u16 family;
+    __u16 port;   // 0 means any port for this IP/family
+    __u8 addr[16];
+};
+
+struct network_watch_key {
+    __u16 family;
+    __u16 port;
+    __u8 addr[16];
+};
+
+// Note on pid_tgid: bpf_get_current_pid_tgid() returns (tgid << 32) | pid.
+// tgid = thread group ID = userspace "PID" (what /proc/PID/ uses).
+// pid = kernel thread ID = userspace "TID".
+// We store tgid first since that's what userspace needs for /proc resolution.
+struct audit_event {
+    __u32 tgid;   // thread group ID (userspace PID), from pid_tgid >> 32
+    __u32 tid;    // thread ID (kernel pid), from pid_tgid & 0xFFFFFFFF
+    __u32 uid;
+    __u32 dev;
+    __u64 inode;
+    __u32 decision; // 0 = prompt userspace, 1 = allow, 2 = deny
+    char comm[16];
+};
+
+// Maps
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 10000);
+    __type(key, struct inode_key);
+    __type(value, __u8);
+} sensitive_inodes SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct policy_key);
+    __type(value, __u8);
+} file_policy SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 256 * 1024);
+} events SEC(".maps");
+
+static __always_inline void emit_audit_event(__u64 pid_tgid, __u32 uid, __u32 dev, __u64 inode, __u32 decision, const char comm[16])
+{
+    struct audit_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+    if (!e)
+        return;
+
+    e->tgid = pid_tgid >> 32;
+    e->tid = pid_tgid & 0xFFFFFFFF;
+    e->uid = uid;
+    e->dev = dev;
+    e->inode = inode;
+    e->decision = decision;
+    __builtin_memcpy(&e->comm, comm, sizeof(e->comm));
+    bpf_ringbuf_submit(e, 0);
+}
+
+struct network_event {
+    __u32 tgid;
+    __u32 tid;
+    __u32 uid;
+    __u32 decision;
+    __u16 family;
+    __u16 port;
+    __u8 addr[16];
+    char comm[16];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 128 * 1024);
+} network_events SEC(".maps");
+
+struct dns_lookup_event {
+    __u32 tgid;
+    __u32 tid;
+    __u32 uid;
+    char host[256];
+    char comm[16];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 128 * 1024);
+} dns_lookup_events SEC(".maps");
+
+static __always_inline void emit_dns_lookup_event(__u64 pid_tgid, __u32 uid, const char host[256], const char comm[16]);
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536);
+    __type(key, __u32);
+    __type(value, __u8);
+} tainted_pids SEC(".maps");
+
+SEC("uprobe/getaddrinfo")
+int audit_getaddrinfo(struct pt_regs *ctx)
+{
+    const char *node = (const char *)PT_REGS_PARM1(ctx);
+    if (!node)
+        return 0;
+
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    char host[256] = {};
+    long copied = bpf_probe_read_user_str(host, sizeof(host), node);
+    if (copied <= 1)
+        return 0;
+
+    __u32 uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
+    char comm[16];
+    bpf_get_current_comm(&comm, sizeof(comm));
+    emit_dns_lookup_event(pid_tgid, uid, host, comm);
+    return 0;
+}
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 131072);
+    __type(key, struct network_policy_key);
+    __type(value, __u8);
+} network_policy SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct network_watch_key);
+    __type(value, __u8);
+} network_watchlist SEC(".maps");
+
+struct create_intent {
+    char path[256];
+};
+
+struct create_event {
+    __u32 tgid;
+    __u32 tid;
+    __u32 uid;
+    char path[256];
+    char comm[16];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536);
+    __type(key, __u64);
+    __type(value, struct create_intent);
+} pending_creates SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 128 * 1024);
+} create_events SEC(".maps");
+
+static __always_inline void emit_network_event(__u64 pid_tgid, __u32 uid, __u32 decision, __u16 family, __u16 port, const __u8 addr[16], const char comm[16])
+{
+    struct network_event *e = bpf_ringbuf_reserve(&network_events, sizeof(*e), 0);
+    if (!e)
+        return;
+
+    e->tgid = pid_tgid >> 32;
+    e->tid = pid_tgid & 0xFFFFFFFF;
+    e->uid = uid;
+    e->decision = decision;
+    e->family = family;
+    e->port = port;
+    __builtin_memcpy(&e->addr, addr, sizeof(e->addr));
+    __builtin_memcpy(&e->comm, comm, sizeof(e->comm));
+    bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline void emit_dns_lookup_event(__u64 pid_tgid, __u32 uid, const char host[256], const char comm[16])
+{
+    struct dns_lookup_event *e = bpf_ringbuf_reserve(&dns_lookup_events, sizeof(*e), 0);
+    if (!e)
+        return;
+
+    e->tgid = pid_tgid >> 32;
+    e->tid = pid_tgid & 0xFFFFFFFF;
+    e->uid = uid;
+    __builtin_memcpy(&e->host, host, sizeof(e->host));
+    __builtin_memcpy(&e->comm, comm, sizeof(e->comm));
+    bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline void emit_create_event(__u64 pid_tgid, __u32 uid, const char path[256], const char comm[16])
+{
+    struct create_event *e = bpf_ringbuf_reserve(&create_events, sizeof(*e), 0);
+    if (!e)
+        return;
+
+    e->tgid = pid_tgid >> 32;
+    e->tid = pid_tgid & 0xFFFFFFFF;
+    e->uid = uid;
+    __builtin_memcpy(&e->path, path, sizeof(e->path));
+    __builtin_memcpy(&e->comm, comm, sizeof(e->comm));
+    bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline int is_public_ipv4(const __u8 addr[16])
+{
+    if (addr[0] == 10)
+        return false;
+    if (addr[0] == 127)
+        return false;
+    if (addr[0] == 169 && addr[1] == 254)
+        return false;
+    if (addr[0] == 172 && addr[1] >= 16 && addr[1] <= 31)
+        return false;
+    if (addr[0] == 192 && addr[1] == 168)
+        return false;
+    return true;
+}
+
+static __always_inline int is_public_ipv6(const __u8 addr[16])
+{
+    if (addr[0] == 0xfc || addr[0] == 0xfd)
+        return false;
+    if (addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80)
+        return false;
+    if (addr[0] == 0 && addr[1] == 0 && addr[2] == 0 && addr[3] == 0 &&
+        addr[4] == 0 && addr[5] == 0 && addr[6] == 0 && addr[7] == 0 &&
+        addr[8] == 0 && addr[9] == 0 && addr[10] == 0 && addr[11] == 0 &&
+        addr[12] == 0 && addr[13] == 0 && addr[14] == 0 && addr[15] == 1)
+        return false;
+    return true;
+}
+
+// LSM hook for file_open
+SEC("lsm/file_open")
+int BPF_PROG(audit_file_open, struct file *file, int ret)
+{
+    if (ret != 0)
+        return ret;
+
+    char comm[16];
+    bpf_get_current_comm(&comm, sizeof(comm));
+
+    struct inode *inode = BPF_CORE_READ(file, f_inode);
+    __u64 ino = BPF_CORE_READ(inode, i_ino);
+    __u32 dev = BPF_CORE_READ(inode, i_sb, s_dev);
+    __u32 uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
+
+    struct inode_key ikey = { .dev = dev, .inode = ino };
+    if (!bpf_map_lookup_elem(&sensitive_inodes, &ikey))
+        return 0;
+
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    struct policy_key pkey = {
+        .pid_tgid = pid_tgid,
+        .dev = dev,
+        .inode = ino,
+    };
+    __u8 *decision = bpf_map_lookup_elem(&file_policy, &pkey);
+    if (decision) {
+        if (*decision == DECISION_ALLOW) {
+            emit_audit_event(pid_tgid, uid, dev, ino, DECISION_ALLOW, comm);
+            return 0;
+        }
+        if (*decision == DECISION_DENY) {
+            emit_audit_event(pid_tgid, uid, dev, ino, DECISION_DENY, comm);
+            return -EPERM;
+        }
+    }
+
+    emit_audit_event(pid_tgid, uid, dev, ino, 0, comm);
+    return 0;
+}
+
+SEC("lsm/socket_connect")
+int BPF_PROG(audit_socket_connect, struct socket *sock, struct sockaddr *address, int addrlen)
+{
+    if (!address)
+        return 0;
+
+    __u16 family = BPF_CORE_READ(address, sa_family);
+    __u16 port = 0;
+    __u8 addr[16] = {};
+
+    if (family == AF_INET) {
+        struct sockaddr_in in4 = {};
+        if (bpf_probe_read_kernel(&in4, sizeof(in4), address) != 0)
+            return 0;
+        port = __builtin_bswap16(in4.sin_port);
+        __builtin_memcpy(addr, &in4.sin_addr.s_addr, 4);
+    } else if (family == AF_INET6) {
+        struct sockaddr_in6 in6 = {};
+        if (bpf_probe_read_kernel(&in6, sizeof(in6), address) != 0)
+            return 0;
+        port = __builtin_bswap16(in6.sin6_port);
+        __builtin_memcpy(addr, &in6.sin6_addr.in6_u.u6_addr8, 16);
+    } else {
+        return 0;
+    }
+
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 tgid = pid_tgid >> 32;
+    __u32 uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
+    char comm[16];
+    bpf_get_current_comm(&comm, sizeof(comm));
+
+    int is_public = family == AF_INET ? is_public_ipv4(addr) : is_public_ipv6(addr);
+    struct network_policy_key key = {
+        .tgid = tgid,
+        .family = family,
+        .port = port,
+    };
+    __builtin_memcpy(key.addr, addr, sizeof(key.addr));
+
+    __u8 *decision = bpf_map_lookup_elem(&network_policy, &key);
+    if (!decision) {
+        key.port = 0;
+        decision = bpf_map_lookup_elem(&network_policy, &key);
+    }
+
+    if (decision) {
+        if (*decision == DECISION_ALLOW) {
+            emit_network_event(pid_tgid, uid, DECISION_ALLOW, family, port, addr, comm);
+            return 0;
+        }
+        if (*decision == DECISION_DENY) {
+            emit_network_event(pid_tgid, uid, DECISION_DENY, family, port, addr, comm);
+            return -EPERM;
+        }
+    }
+
+    struct network_watch_key watch_key = {
+        .family = family,
+        .port = port,
+    };
+    __builtin_memcpy(watch_key.addr, addr, sizeof(watch_key.addr));
+    if (bpf_map_lookup_elem(&network_watchlist, &watch_key)) {
+        emit_network_event(pid_tgid, uid, DECISION_ALLOW, family, port, addr, comm);
+        return 0;
+    }
+
+    if (!bpf_map_lookup_elem(&tainted_pids, &tgid))
+        return 0;
+
+    if (!is_public) {
+        emit_network_event(pid_tgid, uid, DECISION_ALLOW, family, port, addr, comm);
+        return 0;
+    }
+
+    emit_network_event(pid_tgid, uid, 0, family, port, addr, comm);
+    return -EPERM;
+}
+
+// Process exec tracepoint for pre-populating policies
+struct exec_event {
+    __u32 tgid;   // thread group ID (userspace PID)
+    __u32 tid;    // thread ID
+    char comm[16];
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 64 * 1024);
+} exec_events SEC(".maps");
+
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(audit_process_exec, struct task_struct *task, pid_t old_pid, struct linux_binprm *bprm)
+{
+    struct exec_event *e = bpf_ringbuf_reserve(&exec_events, sizeof(*e), 0);
+    if (e) {
+        __u64 pid_tgid = bpf_get_current_pid_tgid();
+        e->tgid = pid_tgid >> 32;
+        e->tid = pid_tgid & 0xFFFFFFFF;
+        bpf_get_current_comm(&e->comm, sizeof(e->comm));
+        bpf_ringbuf_submit(e, 0);
+    }
+    return 0;
+}
+
+struct trace_event_raw_sys_enter_args {
+    __u64 unused;
+    long id;
+    unsigned long args[6];
+};
+
+struct trace_event_raw_sys_exit_args {
+    __u64 unused;
+    long id;
+    long ret;
+};
+
+SEC("tracepoint/syscalls/sys_enter_openat")
+int audit_enter_openat(struct trace_event_raw_sys_enter_args *ctx)
+{
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 tgid = pid_tgid >> 32;
+    if (!bpf_map_lookup_elem(&tainted_pids, &tgid))
+        return 0;
+
+    int flags = (int)ctx->args[2];
+    if (!(flags & O_CREAT))
+        return 0;
+
+    const char *filename = (const char *)ctx->args[1];
+    struct create_intent intent = {};
+    long copied = bpf_probe_read_user_str(intent.path, sizeof(intent.path), filename);
+    if (copied <= 0)
+        return 0;
+
+    bpf_map_update_elem(&pending_creates, &pid_tgid, &intent, BPF_ANY);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_openat")
+int audit_exit_openat(struct trace_event_raw_sys_exit_args *ctx)
+{
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    struct create_intent *intent = bpf_map_lookup_elem(&pending_creates, &pid_tgid);
+    if (!intent)
+        return 0;
+
+    if (ctx->ret >= 0) {
+        char comm[16];
+        __u32 uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
+        bpf_get_current_comm(&comm, sizeof(comm));
+        emit_create_event(pid_tgid, uid, intent->path, comm);
+    }
+
+    bpf_map_delete_elem(&pending_creates, &pid_tgid);
+    return 0;
+}
+
+// Process exit tracepoint for cleanup
+struct exit_event {
+    __u32 tgid;   // thread group ID (userspace PID)
+    __u32 tid;    // thread ID
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 64 * 1024);
+} exit_events SEC(".maps");
+
+SEC("tp_btf/sched_process_exit")
+int BPF_PROG(audit_process_exit, struct task_struct *task)
+{
+    struct exit_event *e = bpf_ringbuf_reserve(&exit_events, sizeof(*e), 0);
+    if (e) {
+        __u64 pid_tgid = bpf_get_current_pid_tgid();
+        e->tgid = pid_tgid >> 32;
+        e->tid = pid_tgid & 0xFFFFFFFF;
+        bpf_ringbuf_submit(e, 0);
+    }
+    return 0;
+}

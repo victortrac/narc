@@ -1,0 +1,205 @@
+package tray
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"fyne.io/systray"
+	"github.com/victortrac/auditor/internal/events"
+)
+
+const (
+	maxMenuEvents  = 5
+	maxPathDisplay = 40
+)
+
+// EventSource provides the data the tray needs from the daemon.
+type EventSource interface {
+	HasUnackedDenies() bool
+	RecentDeniedEvents(n int) []events.Event
+	Subscribe() <-chan struct{}
+}
+
+// Config holds tray configuration.
+type Config struct {
+	DashboardURL string
+	Source       EventSource
+	OnQuit       func()
+}
+
+// HasDisplay returns true if a graphical display is available.
+func HasDisplay() bool {
+	return hasDisplay(os.Getenv("DISPLAY"), os.Getenv("WAYLAND_DISPLAY"))
+}
+
+func hasDisplay(display, wayland string) bool {
+	return display != "" || wayland != ""
+}
+
+// Run starts the system tray on the main goroutine. It blocks until the tray exits.
+// onReady is called once the tray is initialized — start the daemon from here.
+func Run(ctx context.Context, cfg Config, onReady func()) {
+	systray.Run(func() {
+		systray.SetIcon(iconNeutral)
+		systray.SetTooltip("Auditor")
+
+		// Event menu items (initially hidden).
+		eventItems := make([]*systray.MenuItem, maxMenuEvents)
+		for i := range eventItems {
+			eventItems[i] = systray.AddMenuItem("", "")
+			eventItems[i].Hide()
+		}
+
+		systray.AddSeparator()
+		mDashboard := systray.AddMenuItem("Open Dashboard", "Open the auditor web UI")
+		systray.AddSeparator()
+		mQuit := systray.AddMenuItem("Quit", "Stop auditor")
+
+		if onReady != nil {
+			onReady()
+		}
+
+		go updateLoop(ctx, cfg, eventItems)
+
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					systray.Quit()
+					return
+				case <-mDashboard.ClickedCh:
+					openURL(cfg.DashboardURL)
+				case <-mQuit.ClickedCh:
+					if cfg.OnQuit != nil {
+						cfg.OnQuit()
+					}
+					systray.Quit()
+					return
+				}
+			}
+		}()
+
+		// Handle event item clicks — all open the dashboard.
+		for _, item := range eventItems {
+			go func(mi *systray.MenuItem) {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-mi.ClickedCh:
+						openURL(cfg.DashboardURL)
+					}
+				}
+			}(item)
+		}
+	}, func() {
+		// onExit — nothing to clean up; daemon shutdown is handled via OnQuit/ctx.
+	})
+}
+
+func updateLoop(ctx context.Context, cfg Config, items []*systray.MenuItem) {
+	var changeCh <-chan struct{}
+	if cfg.Source != nil {
+		changeCh = cfg.Source.Subscribe()
+	}
+
+	// Run once immediately, then on each change signal.
+	update(cfg, items)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changeCh:
+			update(cfg, items)
+		}
+	}
+}
+
+func update(cfg Config, items []*systray.MenuItem) {
+	if cfg.Source == nil {
+		return
+	}
+
+	// Update icon state.
+	if cfg.Source.HasUnackedDenies() {
+		systray.SetIcon(iconAlert)
+	} else {
+		systray.SetIcon(iconNeutral)
+	}
+
+	// Update event menu items.
+	recent := cfg.Source.RecentDeniedEvents(maxMenuEvents)
+	for i, item := range items {
+		if i < len(recent) {
+			item.SetTitle(eventSummary(recent[i]))
+			item.Show()
+		} else {
+			item.Hide()
+		}
+	}
+}
+
+func eventSummary(e events.Event) string {
+	process := filepath.Base(e.Executable)
+	if process == "" || process == "." {
+		process = e.Comm
+	}
+	if process == "" {
+		process = "process"
+	}
+
+	if e.Type == events.NetworkConnect || e.DestinationIP != "" {
+		host := e.DestinationHost
+		if host == "" {
+			host = e.DestinationIP
+		}
+		return fmt.Sprintf("%s → denied connection to %s:%d", process, host, e.DestinationPort)
+	}
+
+	home, _ := os.UserHomeDir()
+	return fmt.Sprintf("%s → denied access to %s", process, truncatePath(e.FilePath, home))
+}
+
+func truncatePath(p string, home string) string {
+	// Replace home directory prefix with ~.
+	if home != "" && strings.HasPrefix(p, home) {
+		p = "~" + p[len(home):]
+	}
+
+	if len(p) <= maxPathDisplay {
+		return p
+	}
+
+	// Keep the last two path components.
+	dir := filepath.Dir(p)
+	base := filepath.Base(p)
+	parentDir := filepath.Base(dir)
+	return fmt.Sprintf("…/%s/%s", parentDir, base)
+}
+
+func openURL(url string) {
+	if url == "" {
+		return
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "linux":
+		cmd = exec.Command("xdg-open", url)
+	case "darwin":
+		cmd = exec.Command("open", url)
+	default:
+		log.Printf("cannot open URL on %s", runtime.GOOS)
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		log.Printf("warning: opening URL: %v", err)
+		return
+	}
+	go cmd.Wait()
+}
