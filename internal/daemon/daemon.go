@@ -266,8 +266,8 @@ func liveEventDisplayExecutable(e events.Event) string {
 }
 
 func liveEventDisplayResource(e events.Event) string {
-	if value := strings.TrimSpace(e.FilePath); value != "" {
-		return value
+	if e.FilePath != "" {
+		return e.FilePath
 	}
 
 	host := strings.TrimSpace(e.DestinationHost)

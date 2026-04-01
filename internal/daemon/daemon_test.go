@@ -2505,6 +2505,17 @@ func TestFormatLiveEventLogFormatsEnrichedEventShapes(t *testing.T) {
 	}
 }
 
+func TestLiveEventDisplayResourcePreservesFilePathWhitespace(t *testing.T) {
+	event := events.Event{
+		Type:     events.FileAccess,
+		FilePath: "  /tmp/secret.txt  ",
+	}
+
+	if got := liveEventDisplayResource(event); got != event.FilePath {
+		t.Fatalf("liveEventDisplayResource() = %q, want %q", got, event.FilePath)
+	}
+}
+
 func TestRecordCreatedFileAddsDerivedWatchlistAndPersists(t *testing.T) {
 	dir := t.TempDir()
 	store, err := taint.NewStore(config.TaintStatePath(dir))
