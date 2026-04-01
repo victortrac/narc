@@ -2469,6 +2469,20 @@ func TestFormatLiveEventLogFormatsEnrichedEventShapes(t *testing.T) {
 			want: "16:00:00 | DENIED | /usr/bin/curl (PID: 1234) -> 203.0.113.5:80 | clean",
 		},
 		{
+			name: "ipv6 host and ip stay bracketed",
+			event: events.Event{
+				Timestamp:       time.Unix(1710000000, 0).UTC(),
+				Executable:      "/usr/bin/curl",
+				PID:             1234,
+				DestinationHost: "2001:db8::10",
+				DestinationIP:   "2001:db8::20",
+				DestinationPort: 443,
+				Decision:        "denied",
+				Tainted:         false,
+			},
+			want: "16:00:00 | DENIED | /usr/bin/curl (PID: 1234) -> [2001:db8::10]:443 (IP: [2001:db8::20]:443) | clean",
+		},
+		{
 			name: "file event with full path",
 			event: events.Event{
 				Timestamp:  time.Unix(1710000000, 0).UTC(),
