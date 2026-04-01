@@ -283,8 +283,8 @@
 
   function displayEventExecutable(event) {
     var exe = eventExecutable(event);
-    var pid = Number(event && event.pid);
-    if (!pid) return exe;
+    var pid = event && event.pid;
+    if (pid === null || pid === undefined || pid === '') return exe;
     return exe + ' (PID: ' + String(pid) + ')';
   }
 
