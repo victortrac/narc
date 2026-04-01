@@ -22,12 +22,13 @@ const (
 
 // Loader manages the lifecycle of BPF programs and maps.
 type Loader struct {
-	objs           auditObjects
-	lsmLink        link.Link
-	networkLSMLink link.Link
-	dnsLookupLink  link.Link
-	execLink       link.Link
-	exitLink       link.Link
+	objs             auditObjects
+	lsmLink          link.Link
+	networkLSMLink   link.Link
+	dnsLookupLink    link.Link
+	dnsLookupRetLink link.Link
+	execLink         link.Link
+	exitLink         link.Link
 }
 
 // CheckBPFLSM verifies that the BPF LSM is enabled in the kernel.
@@ -104,6 +105,7 @@ func Load() (*Loader, error) {
 	if err := l.attachDNSLookupUprobe(); err != nil {
 		// Best-effort: hostname observation should not block daemon startup.
 		l.dnsLookupLink = nil
+		l.dnsLookupRetLink = nil
 	}
 
 	return l, nil
@@ -139,6 +141,22 @@ func networkPolicyKey(tgid uint32, family uint16, ip string, port uint16) (audit
 	return key, nil
 }
 
+func executableNetworkPolicyKey(dev uint32, inode uint64, family uint16, ip string, port uint16) (auditExecutableNetworkPolicyKey, error) {
+	addr, err := parseNetworkAddr(ip)
+	if err != nil {
+		return auditExecutableNetworkPolicyKey{}, err
+	}
+
+	key := auditExecutableNetworkPolicyKey{
+		Dev:    dev,
+		Inode:  inode,
+		Family: family,
+		Port:   port,
+	}
+	copyNetworkAddr(key.Addr[:], addr)
+	return key, nil
+}
+
 func networkWatchKey(family uint16, ip string, port uint16) (auditNetworkWatchKey, error) {
 	addr, err := parseNetworkAddr(ip)
 	if err != nil {
@@ -153,12 +171,60 @@ func networkWatchKey(family uint16, ip string, port uint16) (auditNetworkWatchKe
 	return key, nil
 }
 
+func hostnameWatchKey(host string, port uint16) (auditHostnameWatchKey, error) {
+	host = normalizeHostname(host)
+	if host == "" {
+		return auditHostnameWatchKey{}, fmt.Errorf("empty hostname")
+	}
+
+	key := auditHostnameWatchKey{
+		Port:     port,
+		HostHash: hashHostname(host),
+	}
+	return key, nil
+}
+
+func executableHostnamePolicyKey(dev uint32, inode uint64, host string, port uint16) (auditExecutableHostnamePolicyKey, error) {
+	host = normalizeHostname(host)
+	if host == "" {
+		return auditExecutableHostnamePolicyKey{}, fmt.Errorf("empty hostname")
+	}
+
+	key := auditExecutableHostnamePolicyKey{
+		Dev:      dev,
+		Inode:    inode,
+		Port:     port,
+		HostHash: hashHostname(host),
+	}
+	return key, nil
+}
+
 func parseNetworkAddr(ip string) (netip.Addr, error) {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("parse ip %q: %w", ip, err)
 	}
 	return addr.Unmap(), nil
+}
+
+func normalizeHostname(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	host = strings.TrimSuffix(host, ".")
+	return host
+}
+
+func hashHostname(host string) uint64 {
+	const (
+		offset uint64 = 1469598103934665603
+		prime  uint64 = 1099511628211
+	)
+
+	hash := offset
+	for i := 0; i < len(host); i++ {
+		hash ^= uint64(host[i])
+		hash *= prime
+	}
+	return hash
 }
 
 func copyNetworkAddr(dst []byte, addr netip.Addr) {
@@ -222,6 +288,24 @@ func (l *Loader) SetNetworkPolicy(tgid uint32, family uint16, ip string, port ui
 	return l.objs.NetworkPolicy.Update(key, decision, ebpf.UpdateAny)
 }
 
+// SetExecutableNetworkPolicy stores a connect-time network policy keyed by executable identity.
+func (l *Loader) SetExecutableNetworkPolicy(dev uint32, inode uint64, family uint16, ip string, port uint16, decision uint8) error {
+	key, err := executableNetworkPolicyKey(dev, inode, family, ip, port)
+	if err != nil {
+		return err
+	}
+	return l.objs.ExecutableNetworkPolicy.Update(key, decision, ebpf.UpdateAny)
+}
+
+// DeleteExecutableNetworkPolicy removes a connect-time network policy keyed by executable identity.
+func (l *Loader) DeleteExecutableNetworkPolicy(dev uint32, inode uint64, family uint16, ip string, port uint16) error {
+	key, err := executableNetworkPolicyKey(dev, inode, family, ip, port)
+	if err != nil {
+		return err
+	}
+	return l.objs.ExecutableNetworkPolicy.Delete(key)
+}
+
 // SetNetworkWatch marks a destination for audit-only logging across all processes.
 func (l *Loader) SetNetworkWatch(family uint16, ip string, port uint16) error {
 	key, err := networkWatchKey(family, ip, port)
@@ -238,6 +322,42 @@ func (l *Loader) DeleteNetworkWatch(family uint16, ip string, port uint16) error
 		return err
 	}
 	return l.objs.NetworkWatchlist.Delete(key)
+}
+
+// SetHostnameWatch marks an exact hostname:port as watched for in-kernel DNS expansion.
+func (l *Loader) SetHostnameWatch(host string, port uint16) error {
+	key, err := hostnameWatchKey(host, port)
+	if err != nil {
+		return err
+	}
+	return l.objs.HostnameWatchlist.Update(key, uint8(1), ebpf.UpdateAny)
+}
+
+// DeleteHostnameWatch removes an exact hostname:port watch template.
+func (l *Loader) DeleteHostnameWatch(host string, port uint16) error {
+	key, err := hostnameWatchKey(host, port)
+	if err != nil {
+		return err
+	}
+	return l.objs.HostnameWatchlist.Delete(key)
+}
+
+// SetExecutableHostnamePolicy stores a kernel-side hostname policy template keyed by executable identity.
+func (l *Loader) SetExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16, decision uint8) error {
+	key, err := executableHostnamePolicyKey(dev, inode, host, port)
+	if err != nil {
+		return err
+	}
+	return l.objs.ExecutableHostnamePolicy.Update(key, decision, ebpf.UpdateAny)
+}
+
+// DeleteExecutableHostnamePolicy removes a kernel-side hostname policy template.
+func (l *Loader) DeleteExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16) error {
+	key, err := executableHostnamePolicyKey(dev, inode, host, port)
+	if err != nil {
+		return err
+	}
+	return l.objs.ExecutableHostnamePolicy.Delete(key)
 }
 
 // EventReader returns a ringbuf reader for file access audit events.
@@ -326,6 +446,11 @@ func (l *Loader) Close() error {
 			firstErr = err
 		}
 	}
+	if l.dnsLookupRetLink != nil {
+		if err := l.dnsLookupRetLink.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if l.exitLink != nil {
 		if err := l.exitLink.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -365,7 +490,13 @@ func (l *Loader) attachDNSLookupUprobe() error {
 	if err != nil {
 		return err
 	}
+	retLink, err := exe.Uretprobe("getaddrinfo", l.objs.AuditGetaddrinfoRet, nil)
+	if err != nil {
+		lnk.Close()
+		return err
+	}
 	l.dnsLookupLink = lnk
+	l.dnsLookupRetLink = retLink
 	return nil
 }
 

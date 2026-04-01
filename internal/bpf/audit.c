@@ -39,6 +39,28 @@ struct network_watch_key {
     __u8 addr[16];
 };
 
+struct hostname_watch_key {
+    __u16 port;
+    __u64 host_hash;
+};
+
+struct executable_hostname_policy_key {
+    __u32 dev;
+    __u32 pad;
+    __u64 inode;
+    __u16 port;
+    __u64 host_hash;
+};
+
+struct executable_network_policy_key {
+    __u32 dev;
+    __u32 pad;
+    __u64 inode;
+    __u16 family;
+    __u16 port;
+    __u8 addr[16];
+};
+
 // Note on pid_tgid: bpf_get_current_pid_tgid() returns (tgid << 32) | pid.
 // tgid = thread group ID = userspace "PID" (what /proc/PID/ uses).
 // pid = kernel thread ID = userspace "TID".
@@ -109,6 +131,8 @@ struct dns_lookup_event {
     __u32 tgid;
     __u32 tid;
     __u32 uid;
+    __u16 family;
+    __u8 addr[16];
     char host[256];
     char comm[16];
 };
@@ -118,34 +142,39 @@ struct {
     __uint(max_entries, 128 * 1024);
 } dns_lookup_events SEC(".maps");
 
-static __always_inline void emit_dns_lookup_event(__u64 pid_tgid, __u32 uid, const char host[256], const char comm[16]);
+struct pending_dns_lookup {
+    __u64 respp;
+    __u16 port;
+    char host[256];
+};
 
 struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 65536);
-    __type(key, __u32);
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u64);
+    __type(value, struct pending_dns_lookup);
+} pending_dns_lookups SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, struct hostname_watch_key);
     __type(value, __u8);
-} tainted_pids SEC(".maps");
+} hostname_watchlist SEC(".maps");
 
-SEC("uprobe/getaddrinfo")
-int audit_getaddrinfo(struct pt_regs *ctx)
-{
-    const char *node = (const char *)PT_REGS_PARM1(ctx);
-    if (!node)
-        return 0;
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, struct executable_hostname_policy_key);
+    __type(value, __u8);
+} executable_hostname_policy SEC(".maps");
 
-    __u64 pid_tgid = bpf_get_current_pid_tgid();
-    char host[256] = {};
-    long copied = bpf_probe_read_user_str(host, sizeof(host), node);
-    if (copied <= 1)
-        return 0;
-
-    __u32 uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
-    char comm[16];
-    bpf_get_current_comm(&comm, sizeof(comm));
-    emit_dns_lookup_event(pid_tgid, uid, host, comm);
-    return 0;
-}
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 131072);
+    __type(key, struct executable_network_policy_key);
+    __type(value, __u8);
+} executable_network_policy SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -160,6 +189,263 @@ struct {
     __type(key, struct network_watch_key);
     __type(value, __u8);
 } network_watchlist SEC(".maps");
+
+static __always_inline void emit_dns_lookup_event(__u64 pid_tgid, __u32 uid, __u16 family, const __u8 addr[16], const char host[256], const char comm[16]);
+
+struct user_sockaddr_in {
+    __u16 sin_family;
+    __u16 sin_port;
+    __u32 sin_addr;
+    __u8 pad[8];
+};
+
+struct user_sockaddr_in6 {
+    __u16 sin6_family;
+    __u16 sin6_port;
+    __u32 sin6_flowinfo;
+    __u8 sin6_addr[16];
+    __u32 sin6_scope_id;
+};
+
+struct user_addrinfo {
+    int ai_flags;
+    int ai_family;
+    int ai_socktype;
+    int ai_protocol;
+    __u32 ai_addrlen;
+    const void *ai_addr;
+    const char *ai_canonname;
+    struct user_addrinfo *ai_next;
+};
+
+static __always_inline __u16 parse_service_port(const char *service)
+{
+    if (!service)
+        return 0;
+
+    char buf[16] = {};
+    long copied = bpf_probe_read_user_str(buf, sizeof(buf), service);
+    if (copied <= 1)
+        return 0;
+
+    if (buf[0] == 'h' && buf[1] == 't' && buf[2] == 't' && buf[3] == 'p' && buf[4] == 0)
+        return 80;
+    if (buf[0] == 'h' && buf[1] == 't' && buf[2] == 't' && buf[3] == 'p' && buf[4] == 's' && buf[5] == 0)
+        return 443;
+
+    __u16 port = 0;
+#pragma unroll
+    for (int i = 0; i < 5; i++) {
+        char c = buf[i];
+        if (c == 0)
+            return port;
+        if (c < '0' || c > '9')
+            return 0;
+        port = port * 10 + (c - '0');
+    }
+    return port;
+}
+
+static __always_inline void normalize_host(char host[256])
+{
+    int last = -1;
+#pragma unroll
+    for (int i = 0; i < 256; i++) {
+        char c = host[i];
+        if (c == 0)
+            break;
+        if (c >= 'A' && c <= 'Z')
+            host[i] = c + ('a' - 'A');
+        last = i;
+    }
+
+    if (last >= 0 && host[last] == '.')
+        host[last] = 0;
+}
+
+static __always_inline __u64 hash_host(const char host[256])
+{
+    __u64 hash = 1469598103934665603ULL;
+#pragma unroll
+    for (int i = 0; i < 256; i++) {
+        char c = host[i];
+        if (c == 0)
+            break;
+        hash ^= (__u8)c;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+static __always_inline int current_executable_identity(__u32 *dev, __u64 *inode)
+{
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task_btf();
+    if (!task)
+        return 0;
+
+    struct mm_struct *mm = BPF_CORE_READ(task, mm);
+    if (!mm)
+        return 0;
+
+    struct file *exe = BPF_CORE_READ(mm, exe_file);
+    if (!exe)
+        return 0;
+
+    struct inode *exe_inode = BPF_CORE_READ(exe, f_inode);
+    if (!exe_inode)
+        return 0;
+
+    *dev = BPF_CORE_READ(exe_inode, i_sb, s_dev);
+    *inode = BPF_CORE_READ(exe_inode, i_ino);
+    return 1;
+}
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536);
+    __type(key, __u32);
+    __type(value, __u8);
+} tainted_pids SEC(".maps");
+
+SEC("uprobe/getaddrinfo")
+int audit_getaddrinfo(struct pt_regs *ctx)
+{
+    const char *node = (const char *)PT_REGS_PARM1(ctx);
+    const char *service = (const char *)PT_REGS_PARM2(ctx);
+    const void *respp = (const void *)PT_REGS_PARM4(ctx);
+    if (!node || !respp)
+        return 0;
+
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    struct pending_dns_lookup pending = {};
+    pending.respp = (__u64)respp;
+    long copied = bpf_probe_read_user_str(pending.host, sizeof(pending.host), node);
+    if (copied <= 1)
+        return 0;
+    pending.port = parse_service_port(service);
+    normalize_host(pending.host);
+
+    bpf_map_update_elem(&pending_dns_lookups, &pid_tgid, &pending, BPF_ANY);
+    return 0;
+}
+
+SEC("uretprobe/getaddrinfo")
+int audit_getaddrinfo_ret(struct pt_regs *ctx)
+{
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    struct pending_dns_lookup *pending = bpf_map_lookup_elem(&pending_dns_lookups, &pid_tgid);
+    if (!pending)
+        return 0;
+
+    int ret = PT_REGS_RC(ctx);
+    if (ret != 0)
+        goto cleanup;
+
+    struct user_addrinfo *result = 0;
+    const void *respp = (const void *)(unsigned long)pending->respp;
+    if (bpf_probe_read_user(&result, sizeof(result), respp) != 0 || !result)
+        goto cleanup;
+
+    __u32 uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
+    char comm[16];
+    bpf_get_current_comm(&comm, sizeof(comm));
+    __u8 watch_enabled = 0;
+    __u8 *decision = 0;
+
+    if (pending->port != 0 && pending->host[0] != 0) {
+        struct hostname_watch_key watch_template = {
+            .port = pending->port,
+            .host_hash = hash_host(pending->host),
+        };
+        if (bpf_map_lookup_elem(&hostname_watchlist, &watch_template))
+            watch_enabled = 1;
+
+        __u32 exe_dev = 0;
+        __u64 exe_inode = 0;
+        if (current_executable_identity(&exe_dev, &exe_inode)) {
+            struct executable_hostname_policy_key exact_key = {
+                .dev = exe_dev,
+                .inode = exe_inode,
+                .port = pending->port,
+                .host_hash = watch_template.host_hash,
+            };
+            decision = bpf_map_lookup_elem(&executable_hostname_policy, &exact_key);
+        }
+        if (!decision) {
+            struct executable_hostname_policy_key wildcard_key = {
+                .port = pending->port,
+                .host_hash = watch_template.host_hash,
+            };
+            decision = bpf_map_lookup_elem(&executable_hostname_policy, &wildcard_key);
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        if (!result)
+            break;
+
+        struct user_addrinfo ai = {};
+        if (bpf_probe_read_user(&ai, sizeof(ai), result) != 0)
+            break;
+
+        if (ai.ai_family == AF_INET && ai.ai_addr) {
+            struct user_sockaddr_in in4 = {};
+            if (bpf_probe_read_user(&in4, sizeof(in4), ai.ai_addr) == 0) {
+                __u8 addr[16] = {};
+                __builtin_memcpy(addr, &in4.sin_addr, 4);
+                if (watch_enabled) {
+                    struct network_watch_key watch_key = {
+                        .family = AF_INET,
+                        .port = pending->port,
+                    };
+                    __builtin_memcpy(watch_key.addr, addr, sizeof(watch_key.addr));
+                    __u8 enabled = 1;
+                    bpf_map_update_elem(&network_watchlist, &watch_key, &enabled, BPF_ANY);
+                }
+                if (decision) {
+                    struct network_policy_key policy_key = {
+                        .tgid = pid_tgid >> 32,
+                        .family = AF_INET,
+                        .port = pending->port,
+                    };
+                    __builtin_memcpy(policy_key.addr, addr, sizeof(policy_key.addr));
+                    bpf_map_update_elem(&network_policy, &policy_key, decision, BPF_ANY);
+                }
+                emit_dns_lookup_event(pid_tgid, uid, AF_INET, addr, pending->host, comm);
+            }
+        } else if (ai.ai_family == AF_INET6 && ai.ai_addr) {
+            struct user_sockaddr_in6 in6 = {};
+            if (bpf_probe_read_user(&in6, sizeof(in6), ai.ai_addr) == 0) {
+                if (watch_enabled) {
+                    struct network_watch_key watch_key = {
+                        .family = AF_INET6,
+                        .port = pending->port,
+                    };
+                    __builtin_memcpy(watch_key.addr, in6.sin6_addr, sizeof(watch_key.addr));
+                    __u8 enabled = 1;
+                    bpf_map_update_elem(&network_watchlist, &watch_key, &enabled, BPF_ANY);
+                }
+                if (decision) {
+                    struct network_policy_key policy_key = {
+                        .tgid = pid_tgid >> 32,
+                        .family = AF_INET6,
+                        .port = pending->port,
+                    };
+                    __builtin_memcpy(policy_key.addr, in6.sin6_addr, sizeof(policy_key.addr));
+                    bpf_map_update_elem(&network_policy, &policy_key, decision, BPF_ANY);
+                }
+                emit_dns_lookup_event(pid_tgid, uid, AF_INET6, in6.sin6_addr, pending->host, comm);
+            }
+        }
+
+        result = ai.ai_next;
+    }
+
+cleanup:
+    bpf_map_delete_elem(&pending_dns_lookups, &pid_tgid);
+    return 0;
+}
 
 struct create_intent {
     char path[256];
@@ -202,7 +488,7 @@ static __always_inline void emit_network_event(__u64 pid_tgid, __u32 uid, __u32 
     bpf_ringbuf_submit(e, 0);
 }
 
-static __always_inline void emit_dns_lookup_event(__u64 pid_tgid, __u32 uid, const char host[256], const char comm[16])
+static __always_inline void emit_dns_lookup_event(__u64 pid_tgid, __u32 uid, __u16 family, const __u8 addr[16], const char host[256], const char comm[16])
 {
     struct dns_lookup_event *e = bpf_ringbuf_reserve(&dns_lookup_events, sizeof(*e), 0);
     if (!e)
@@ -211,6 +497,8 @@ static __always_inline void emit_dns_lookup_event(__u64 pid_tgid, __u32 uid, con
     e->tgid = pid_tgid >> 32;
     e->tid = pid_tgid & 0xFFFFFFFF;
     e->uid = uid;
+    e->family = family;
+    __builtin_memcpy(&e->addr, addr, sizeof(e->addr));
     __builtin_memcpy(&e->host, host, sizeof(e->host));
     __builtin_memcpy(&e->comm, comm, sizeof(e->comm));
     bpf_ringbuf_submit(e, 0);
@@ -344,6 +632,37 @@ int BPF_PROG(audit_socket_connect, struct socket *sock, struct sockaddr *address
     if (!decision) {
         key.port = 0;
         decision = bpf_map_lookup_elem(&network_policy, &key);
+    }
+
+    if (!decision) {
+        __u32 exe_dev = 0;
+        __u64 exe_inode = 0;
+        if (current_executable_identity(&exe_dev, &exe_inode)) {
+            struct executable_network_policy_key exact_key = {
+                .dev = exe_dev,
+                .inode = exe_inode,
+                .family = family,
+                .port = port,
+            };
+            __builtin_memcpy(exact_key.addr, addr, sizeof(exact_key.addr));
+            decision = bpf_map_lookup_elem(&executable_network_policy, &exact_key);
+            if (!decision) {
+                exact_key.port = 0;
+                decision = bpf_map_lookup_elem(&executable_network_policy, &exact_key);
+            }
+        }
+    }
+    if (!decision) {
+        struct executable_network_policy_key wildcard_key = {
+            .family = family,
+            .port = port,
+        };
+        __builtin_memcpy(wildcard_key.addr, addr, sizeof(wildcard_key.addr));
+        decision = bpf_map_lookup_elem(&executable_network_policy, &wildcard_key);
+        if (!decision) {
+            wildcard_key.port = 0;
+            decision = bpf_map_lookup_elem(&executable_network_policy, &wildcard_key);
+        }
     }
 
     if (decision) {

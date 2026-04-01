@@ -87,6 +87,14 @@ func TestNetworkPolicyMapsPresent(t *testing.T) {
 		t.Fatalf("network_policy map type = %v, want %v", networkPolicy.Type, ebpf.LRUHash)
 	}
 
+	executableNetworkPolicy, ok := spec.Maps["executable_network_policy"]
+	if !ok {
+		t.Fatal("executable_network_policy map spec not found")
+	}
+	if executableNetworkPolicy.Type != ebpf.LRUHash {
+		t.Fatalf("executable_network_policy map type = %v, want %v", executableNetworkPolicy.Type, ebpf.LRUHash)
+	}
+
 	taintedPIDs, ok := spec.Maps["tainted_pids"]
 	if !ok {
 		t.Fatal("tainted_pids map spec not found")
@@ -108,6 +116,29 @@ func TestNetworkWatchlistMapPresent(t *testing.T) {
 	}
 	if watchlistMap.Type != ebpf.LRUHash {
 		t.Fatalf("network_watchlist map type = %v, want %v", watchlistMap.Type, ebpf.LRUHash)
+	}
+}
+
+func TestHostnameTemplateMapsPresent(t *testing.T) {
+	spec, err := loadAudit()
+	if err != nil {
+		t.Fatalf("loadAudit: %v", err)
+	}
+
+	watchlistMap, ok := spec.Maps["hostname_watchlist"]
+	if !ok {
+		t.Fatal("hostname_watchlist map spec not found")
+	}
+	if watchlistMap.Type != ebpf.LRUHash {
+		t.Fatalf("hostname_watchlist map type = %v, want %v", watchlistMap.Type, ebpf.LRUHash)
+	}
+
+	policyMap, ok := spec.Maps["executable_hostname_policy"]
+	if !ok {
+		t.Fatal("executable_hostname_policy map spec not found")
+	}
+	if policyMap.Type != ebpf.LRUHash {
+		t.Fatalf("executable_hostname_policy map type = %v, want %v", policyMap.Type, ebpf.LRUHash)
 	}
 }
 

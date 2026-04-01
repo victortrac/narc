@@ -26,6 +26,10 @@ type FallbackResolver struct {
 	resolvers []NetIPResolver
 }
 
+type aggregatingResolver struct {
+	resolvers []NetIPResolver
+}
+
 // NewProviderCache constructs a provider cache from an injected resolver and
 // provider-to-domain seed list.
 func NewProviderCache(resolver NetIPResolver, providerDomains map[string][]string) *ProviderCache {
@@ -69,7 +73,7 @@ func NewTrustedResolver(servers []string) NetIPResolver {
 			return net.DefaultResolver.LookupNetIP(ctx, network, host)
 		})
 	}
-	return NewFallbackResolver(resolvers...)
+	return aggregatingResolver{resolvers: resolvers}
 }
 
 func (r FallbackResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
@@ -80,6 +84,39 @@ func (r FallbackResolver) LookupNetIP(ctx context.Context, network, host string)
 			return addrs, nil
 		}
 		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no resolvers configured")
+	}
+	return nil, lastErr
+}
+
+func (r aggregatingResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	var (
+		lastErr error
+		seen    = make(map[netip.Addr]struct{})
+		out     []netip.Addr
+	)
+	for _, resolver := range r.resolvers {
+		addrs, err := resolver.LookupNetIP(ctx, network, host)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		for _, addr := range addrs {
+			addr = addr.Unmap()
+			if !addr.IsValid() {
+				continue
+			}
+			if _, ok := seen[addr]; ok {
+				continue
+			}
+			seen[addr] = struct{}{}
+			out = append(out, addr)
+		}
+	}
+	if len(out) > 0 {
+		return out, nil
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no resolvers configured")

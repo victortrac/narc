@@ -266,6 +266,48 @@ func TestSave_PersistsWatchlist(t *testing.T) {
 	}
 }
 
+func TestReload_PicksUpExternalFileChange(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "watchlist.yaml")
+
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Save(Watchlist{
+		Network: []WatchlistEntry{{Destination: "github.com:443"}},
+	}); err != nil {
+		t.Fatalf("Save(initial): %v", err)
+	}
+
+	external, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore external: %v", err)
+	}
+	entry, _, err := external.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry: %v", err)
+	}
+	if _, err := external.AddRule("network", entry.ID, Rule{
+		Executable: "*",
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+
+	if err := store.Reload(); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	rule, found := store.LookupRule("/opt/brave-bin/brave", "network", "github.com:443")
+	if !found {
+		t.Fatal("expected Reload to pick up external wildcard deny rule")
+	}
+	if rule.Decision != "deny" {
+		t.Fatalf("LookupRule().Decision = %q, want %q", rule.Decision, "deny")
+	}
+}
+
 func TestGet_ReturnsCopy(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "watchlist.yaml")

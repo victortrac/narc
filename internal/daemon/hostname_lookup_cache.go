@@ -48,6 +48,20 @@ func (c *hostnameLookupCache) StoreLookup(pid uint32, host string, addrs []netip
 		addrs:      addrs,
 		observedAt: when,
 	}
+	// Merge with existing entry so IPs from previous lookups are retained.
+	// DNS round-robin and CDN load balancing return different subsets of IPs
+	// across lookups; merging ensures we recognise all of them.
+	if existing, ok := c.byHost[host]; ok {
+		seen := make(map[netip.Addr]struct{}, len(entry.addrs))
+		for _, a := range entry.addrs {
+			seen[a] = struct{}{}
+		}
+		for _, a := range existing.addrs {
+			if _, ok := seen[a]; !ok {
+				entry.addrs = append(entry.addrs, a)
+			}
+		}
+	}
 	c.byHost[host] = entry
 	if pid != 0 {
 		c.byPID[pid] = append(c.byPID[pid], entry)

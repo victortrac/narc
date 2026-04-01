@@ -103,6 +103,30 @@ func (s *Store) SaveText(text string) error {
 	return s.writeLocked()
 }
 
+// Reload refreshes the in-memory watchlist from disk.
+func (s *Store) Reload() error {
+	var wl Watchlist
+
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read watchlist: %w", err)
+		}
+		wl = DefaultWatchlist()
+	} else if err := yaml.Unmarshal(data, &wl); err != nil {
+		return fmt.Errorf("parse watchlist: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.wl = wl
+	if assignMissingIDs(&s.wl) {
+		return s.writeLocked()
+	}
+	return nil
+}
+
 // DefaultWatchlist returns a watchlist with commonly sensitive file and
 // network entries.
 func DefaultWatchlist() Watchlist {
@@ -486,6 +510,19 @@ func removeRuleFromSlice(entries *[]WatchlistEntry, ruleID string) bool {
 				(*entries)[i].Rules = append((*entries)[i].Rules[:j], (*entries)[i].Rules[j+1:]...)
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// HasNetworkEntry reports whether the watchlist contains a network entry for the
+// given destination (e.g. "github.com:443").
+func (s *Store) HasNetworkEntry(destination string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, entry := range s.wl.Network {
+		if entry.Destination == destination {
+			return true
 		}
 	}
 	return false

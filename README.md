@@ -41,6 +41,42 @@ A compromised `npm` package or `pip` dependency reads your `~/.aws/credentials` 
 NARC connects those steps. It taints the process on read, follows forks and derived files, and intercepts the outbound connection. You get a prompt before anything leaves your machine.
 
 ## What It Does
+Narc lets you define a watchlist for:
+- **files**: examples: `~/.aws/config`, `~/**/wallet.dat`
+- **network hostnames**: example: `api.openai.com:443`
+- **executables**: example: `/usr/bin/curl`
+
+Any time a file, network hostname, or executable in your watchlist is read, requested, or run, Narc logs the event in the audit history.  You can one-click create policies around these events to block requests or edit the ~/.config/narc/watchlist.toml` directly.
+
+Example `~/.config/narc/watchlist.toml`:
+
+```toml
+files:
+    # watch access to anything in ~/.ssh
+    - id: db6043af
+      path: ~/.ssh/
+
+    # deny all reads to ~/.aws/credentials
+    - id: 008ccf64
+      path: ~/.aws/credentials
+      rules:
+        - id: fb78cabd
+          executable: '*'
+          decision: deny
+          enabled: true
+
+    # deny by default access to ~/.config/gcloud but allow the gcloud python CLI access
+    - id: 3da7a644
+      path: /home/victor/.config/gcloud/*
+      rules:
+        - id: 1
+          executable: *
+          decision: deny
+        - id: 2
+          executable: /home/victor/bin/google-cloud-sdk/platform/bundledpythonunix/bin/python3
+          decision: allow
+```
+
 
 - **File monitoring** — eBPF LSM `file_open` hook watches sensitive file reads
 - **Taint propagation** — taints flow to child processes and files written by tainted processes
@@ -57,12 +93,12 @@ Start NARC in the foreground:
 ./narc start
 ```
 
-On first run, NARC will request `sudo` once so it can apply the required Linux capabilities to the binary and restart itself. After that, the same binary should start without another privilege prompt.
+On first run, NARC will request `sudo` once so it can apply the required Linux capabilities to the binary and restart itself. After that, the same binary should start without another privilege prompt. Narc will ask for a sudo password every time the binary is replaced or upgraded.
 
-Useful commands:
+Useful commands if narc is running in the background:
 
 ```bash
-# Show current narc status
+# Show current narc status, including the local admin UI URL and token
 ./narc status
 
 # Launch the local UI

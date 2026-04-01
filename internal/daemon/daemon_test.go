@@ -9,7 +9,9 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/victortrac/narc/internal/config"
 	"github.com/victortrac/narc/internal/events"
 	"github.com/victortrac/narc/internal/taint"
+	"github.com/victortrac/narc/internal/userctx"
 	"github.com/victortrac/narc/internal/watchlist"
 )
 
@@ -335,6 +338,12 @@ func TestParseDNSLookupEventIncludesHostname(t *testing.T) {
 	write(uint32(42))
 	write(uint32(43))
 	write(uint32(1000))
+	write(uint16(0))
+
+	addr := make([]byte, 16)
+	if _, err := buf.Write(addr); err != nil {
+		t.Fatalf("buf.Write(addr): %v", err)
+	}
 
 	host := make([]byte, 256)
 	copy(host, "api.openai.com")
@@ -360,6 +369,71 @@ func TestParseDNSLookupEventIncludesHostname(t *testing.T) {
 	}
 	if e.Comm != "curl" {
 		t.Fatalf("Comm = %q, want %q", e.Comm, "curl")
+	}
+	if e.Address.IsValid() {
+		t.Fatalf("Address = %q, want invalid", e.Address.String())
+	}
+}
+
+func TestParseDNSLookupEventIncludesResolvedAddress(t *testing.T) {
+	var buf bytes.Buffer
+	write := func(v any) {
+		if err := binary.Write(&buf, nativeEndian, v); err != nil {
+			t.Fatalf("binary.Write(%T): %v", v, err)
+		}
+	}
+
+	write(uint32(42))
+	write(uint32(43))
+	write(uint32(1000))
+	write(uint16(2))
+
+	addr := make([]byte, 16)
+	copy(addr, []byte{140, 82, 113, 3})
+	if _, err := buf.Write(addr); err != nil {
+		t.Fatalf("buf.Write(addr): %v", err)
+	}
+
+	host := make([]byte, 256)
+	copy(host, "github.com")
+	if _, err := buf.Write(host); err != nil {
+		t.Fatalf("buf.Write(host): %v", err)
+	}
+
+	comm := make([]byte, 16)
+	copy(comm, "curl")
+	if _, err := buf.Write(comm); err != nil {
+		t.Fatalf("buf.Write(comm): %v", err)
+	}
+
+	e := parseDNSLookupEvent(buf.Bytes())
+	if e.PID != 42 {
+		t.Fatalf("PID = %d, want 42", e.PID)
+	}
+	if e.TGID != 43 {
+		t.Fatalf("TGID = %d, want 43", e.TGID)
+	}
+	if e.Host != "github.com" {
+		t.Fatalf("Host = %q, want %q", e.Host, "github.com")
+	}
+	if e.Comm != "curl" {
+		t.Fatalf("Comm = %q, want %q", e.Comm, "curl")
+	}
+
+	value := reflect.ValueOf(e)
+	addressField := value.FieldByName("Address")
+	if !addressField.IsValid() {
+		t.Fatal("expected dnsLookupEvent to expose the resolved address")
+	}
+	address, ok := addressField.Interface().(netip.Addr)
+	if !ok {
+		t.Fatalf("Address field type = %T, want netip.Addr", addressField.Interface())
+	}
+	if !address.IsValid() {
+		t.Fatal("expected resolved address to be populated")
+	}
+	if address.String() != "140.82.113.3" {
+		t.Fatalf("Address = %q, want %q", address.String(), "140.82.113.3")
 	}
 }
 
@@ -403,16 +477,19 @@ func TestParseCreateEventIncludesPath(t *testing.T) {
 }
 
 type fakeLoader struct {
-	added            []inodeCacheKey
-	removed          []inodeCacheKey
-	filePolicies     []fakeFilePolicy
-	deletedPolicies  []uint64
-	taintedPIDs      []uint32
-	removedTainted   []uint32
-	removeTaintedErr error
-	networkPolicies  []fakeNetworkPolicy
-	removedNetworks  []uint32
-	networkWatchlist []fakeWatchedNetwork
+	added                   []inodeCacheKey
+	removed                 []inodeCacheKey
+	filePolicies            []fakeFilePolicy
+	deletedPolicies         []uint64
+	taintedPIDs             []uint32
+	removedTainted          []uint32
+	removeTaintedErr        error
+	networkPolicies         []fakeNetworkPolicy
+	removedNetworks         []uint32
+	executableNetPolicies   []fakeExecutableNetworkPolicy
+	networkWatchlist        []fakeWatchedNetwork
+	hostnameWatchTemplates  []fakeHostnameWatchTemplate
+	hostnamePolicyTemplates []fakeHostnamePolicyTemplate
 }
 
 type fakeFilePolicy struct {
@@ -430,10 +507,32 @@ type fakeNetworkPolicy struct {
 	decision uint8
 }
 
+type fakeExecutableNetworkPolicy struct {
+	dev      uint32
+	inode    uint64
+	family   uint16
+	ip       string
+	port     uint16
+	decision uint8
+}
+
 type fakeWatchedNetwork struct {
 	family uint16
 	ip     string
 	port   uint16
+}
+
+type fakeHostnameWatchTemplate struct {
+	host string
+	port uint16
+}
+
+type fakeHostnamePolicyTemplate struct {
+	dev      uint32
+	inode    uint64
+	host     string
+	port     uint16
+	decision uint8
 }
 
 func (f *fakeLoader) AddSensitiveInode(dev uint32, inode uint64) error {
@@ -463,6 +562,28 @@ func (f *fakeLoader) SetNetworkPolicy(tgid uint32, family uint16, ip string, por
 		port:     port,
 		decision: decision,
 	})
+	return nil
+}
+func (f *fakeLoader) SetExecutableNetworkPolicy(dev uint32, inode uint64, family uint16, ip string, port uint16, decision uint8) error {
+	f.executableNetPolicies = append(f.executableNetPolicies, fakeExecutableNetworkPolicy{
+		dev:      dev,
+		inode:    inode,
+		family:   family,
+		ip:       ip,
+		port:     port,
+		decision: decision,
+	})
+	return nil
+}
+func (f *fakeLoader) DeleteExecutableNetworkPolicy(dev uint32, inode uint64, family uint16, ip string, port uint16) error {
+	var kept []fakeExecutableNetworkPolicy
+	for _, entry := range f.executableNetPolicies {
+		if entry.dev == dev && entry.inode == inode && entry.family == family && entry.ip == ip && entry.port == port {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	f.executableNetPolicies = kept
 	return nil
 }
 func (f *fakeLoader) AddTaintedProcess(tgid uint32) error {
@@ -498,6 +619,45 @@ func (f *fakeLoader) DeleteNetworkWatch(family uint16, ip string, port uint16) e
 		kept = append(kept, entry)
 	}
 	f.networkWatchlist = kept
+	return nil
+}
+func (f *fakeLoader) SetHostnameWatch(host string, port uint16) error {
+	f.hostnameWatchTemplates = append(f.hostnameWatchTemplates, fakeHostnameWatchTemplate{
+		host: host,
+		port: port,
+	})
+	return nil
+}
+func (f *fakeLoader) DeleteHostnameWatch(host string, port uint16) error {
+	var kept []fakeHostnameWatchTemplate
+	for _, entry := range f.hostnameWatchTemplates {
+		if entry.host == host && entry.port == port {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	f.hostnameWatchTemplates = kept
+	return nil
+}
+func (f *fakeLoader) SetExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16, decision uint8) error {
+	f.hostnamePolicyTemplates = append(f.hostnamePolicyTemplates, fakeHostnamePolicyTemplate{
+		dev:      dev,
+		inode:    inode,
+		host:     host,
+		port:     port,
+		decision: decision,
+	})
+	return nil
+}
+func (f *fakeLoader) DeleteExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16) error {
+	var kept []fakeHostnamePolicyTemplate
+	for _, entry := range f.hostnamePolicyTemplates {
+		if entry.dev == dev && entry.inode == inode && entry.host == host && entry.port == port {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	f.hostnamePolicyTemplates = kept
 	return nil
 }
 func (f *fakeLoader) EventReader() (*ringbuf.Reader, error)       { return nil, nil }
@@ -542,27 +702,32 @@ func TestResolveFileAccessDecisionAllowsWatchedFileWithoutPolicy(t *testing.T) {
 	}
 }
 
-func TestApplyWatchlistProgramsNetworkWatchlistEntries(t *testing.T) {
+func TestApplyWatchlistCachesHostnameWatchTargetsWithoutResolvingDNS(t *testing.T) {
 	loader := &fakeLoader{}
+	resolver := &countingNetIPResolver{
+		records: map[string][]netip.Addr{"platform.openai.com": {netip.MustParseAddr("104.18.33.45")}},
+	}
 	d := &Daemon{
 		loader:      loader,
-		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"platform.openai.com": {netip.MustParseAddr("104.18.33.45")}}},
+		dnsResolver: resolver,
 	}
 
 	if err := d.applyWatchlist(watchlist.Watchlist{Network: []watchlist.WatchlistEntry{{Destination: "platform.openai.com:443"}}}); err != nil {
 		t.Fatalf("applyWatchlist() error: %v", err)
 	}
 
-	if len(loader.networkWatchlist) != 1 {
-		t.Fatalf("expected 1 network watchlist entry, got %d", len(loader.networkWatchlist))
+	if resolver.LookupCount("platform.openai.com") != 0 {
+		t.Fatalf("applyWatchlist() performed %d DNS lookups, want 0", resolver.LookupCount("platform.openai.com"))
 	}
-	got := loader.networkWatchlist[0]
-	if got.ip != "104.18.33.45" || got.port != 443 || got.family != 2 {
-		t.Fatalf("unexpected watched network entry: %+v", got)
+	if len(loader.networkWatchlist) != 0 {
+		t.Fatalf("expected 0 concrete network watchlist entries, got %d", len(loader.networkWatchlist))
+	}
+	if ports := d.networkWatchHosts["platform.openai.com"]; len(ports) != 1 {
+		t.Fatalf("expected hostname watch target for platform.openai.com, got %v", ports)
 	}
 }
 
-func TestApplyWatchlistProgramsStoredNetworkPolicyDestinationsIntoWatchlist(t *testing.T) {
+func TestApplyWatchlistCachesStoredNetworkPolicyDestinationsWithoutResolvingDNS(t *testing.T) {
 	dir := t.TempDir()
 	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
 	if err != nil {
@@ -580,22 +745,519 @@ func TestApplyWatchlistProgramsStoredNetworkPolicyDestinationsIntoWatchlist(t *t
 	}
 
 	loader := &fakeLoader{}
+	resolver := &countingNetIPResolver{
+		records: map[string][]netip.Addr{"platform.openai.com": {netip.MustParseAddr("104.18.33.45")}},
+	}
 	d := &Daemon{
 		store:       store,
 		loader:      loader,
-		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"platform.openai.com": {netip.MustParseAddr("104.18.33.45")}}},
+		dnsResolver: resolver,
 	}
 
 	if err := d.applyWatchlist(store.Get()); err != nil {
 		t.Fatalf("applyWatchlist() error: %v", err)
 	}
 
-	if len(loader.networkWatchlist) != 1 {
-		t.Fatalf("expected 1 network watchlist entry, got %d", len(loader.networkWatchlist))
+	if resolver.LookupCount("platform.openai.com") != 0 {
+		t.Fatalf("applyWatchlist() performed %d DNS lookups, want 0", resolver.LookupCount("platform.openai.com"))
 	}
-	got := loader.networkWatchlist[0]
-	if got.ip != "104.18.33.45" || got.port != 443 || got.family != 2 {
-		t.Fatalf("unexpected watched network entry: %+v", got)
+	if len(loader.networkWatchlist) != 0 {
+		t.Fatalf("expected 0 concrete network watchlist entries, got %d", len(loader.networkWatchlist))
+	}
+}
+
+func TestApplyWatchlistProgramsHostnameWatchTemplates(t *testing.T) {
+	loader := &fakeLoader{}
+	d := &Daemon{
+		loader:      loader,
+		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.113.3")}}},
+	}
+
+	if err := d.applyWatchlist(watchlist.Watchlist{Network: []watchlist.WatchlistEntry{{Destination: "github.com:443"}}}); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+
+	field := reflect.ValueOf(loader).Elem().FieldByName("hostnameWatchTemplates")
+	if !field.IsValid() {
+		t.Fatal("expected fakeLoader to expose hostnameWatchTemplates")
+	}
+	if field.Len() != 1 {
+		t.Fatalf("expected 1 hostname watch template, got %d", field.Len())
+	}
+	entry := field.Index(0)
+	host := entry.FieldByName("host")
+	port := entry.FieldByName("port")
+	if !host.IsValid() || !port.IsValid() {
+		t.Fatal("expected hostname watch template to expose host and port")
+	}
+	if host.String() != "github.com" || uint16(port.Uint()) != 443 {
+		t.Fatalf("unexpected hostname watch template: host=%q port=%d", host.String(), uint16(port.Uint()))
+	}
+}
+
+func TestApplyWatchlistProgramsHostnamePolicyTemplateForExactExecutableRule(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "curl")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(executable): %v", err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	expectedDev := executableKernelDeviceForTest(t, executablePath)
+
+	stat, err := os.Stat(executablePath)
+	if err != nil {
+		t.Fatalf("Stat(executable): %v", err)
+	}
+	sys, ok := stat.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("expected Stat_t for executable, got %T", stat.Sys())
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:       store,
+		loader:      loader,
+		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.113.3")}}},
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+
+	field := reflect.ValueOf(loader).Elem().FieldByName("hostnamePolicyTemplates")
+	if !field.IsValid() {
+		t.Fatal("expected fakeLoader to expose hostnamePolicyTemplates")
+	}
+	if field.Len() != 1 {
+		t.Fatalf("expected 1 hostname policy template, got %d", field.Len())
+	}
+	entryValue := field.Index(0)
+	host := entryValue.FieldByName("host")
+	port := entryValue.FieldByName("port")
+	dev := entryValue.FieldByName("dev")
+	inode := entryValue.FieldByName("inode")
+	decision := entryValue.FieldByName("decision")
+	if !host.IsValid() || !port.IsValid() || !dev.IsValid() || !inode.IsValid() || !decision.IsValid() {
+		t.Fatal("expected hostname policy template to expose host, port, dev, inode, and decision")
+	}
+	if host.String() != "github.com" || uint16(port.Uint()) != 443 {
+		t.Fatalf("unexpected hostname policy template target: host=%q port=%d", host.String(), uint16(port.Uint()))
+	}
+	if uint32(dev.Uint()) != expectedDev {
+		t.Fatalf("template dev = %d, want %d", uint32(dev.Uint()), expectedDev)
+	}
+	if inode.Uint() != sys.Ino {
+		t.Fatalf("template inode = %d, want %d", inode.Uint(), sys.Ino)
+	}
+	if uint8(decision.Uint()) != bpf.DecisionDeny {
+		t.Fatalf("template decision = %d, want %d", uint8(decision.Uint()), bpf.DecisionDeny)
+	}
+}
+
+func TestRefreshResolvedNetworkStateProgramsExecutableNetworkPolicyForExactExecutableRule(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "brave")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(executable): %v", err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	expectedDev := executableKernelDeviceForTest(t, executablePath)
+
+	stat, err := os.Stat(executablePath)
+	if err != nil {
+		t.Fatalf("Stat(executable): %v", err)
+	}
+	sys, ok := stat.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("expected Stat_t for executable, got %T", stat.Sys())
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:       store,
+		loader:      loader,
+		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.114.4")}}},
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+	if err := d.refreshResolvedNetworkState(time.Unix(1710000001, 0).UTC()); err != nil {
+		t.Fatalf("refreshResolvedNetworkState() error: %v", err)
+	}
+
+	if len(loader.executableNetPolicies) != 1 {
+		t.Fatalf("expected 1 executable network policy, got %d", len(loader.executableNetPolicies))
+	}
+	got := loader.executableNetPolicies[0]
+	if got.dev != expectedDev || got.inode != sys.Ino {
+		t.Fatalf("unexpected executable identity in policy: %+v", got)
+	}
+	if got.family != 2 || got.ip != "140.82.114.4" || got.port != 443 {
+		t.Fatalf("unexpected executable network target: %+v", got)
+	}
+	if got.decision != bpf.DecisionDeny {
+		t.Fatalf("policy decision = %d, want %d", got.decision, bpf.DecisionDeny)
+	}
+}
+
+func TestRefreshResolvedNetworkStateUpdatesExecutableNetworkPoliciesWithFreshDNS(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "brave")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(executable): %v", err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	type rotatingResolver struct{ calls int }
+	var resolver rotatingResolver
+	d := &Daemon{
+		store:  store,
+		loader: &fakeLoader{},
+		dnsResolver: fakeNetIPResolverFunc(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			resolver.calls++
+			if resolver.calls == 1 {
+				return []netip.Addr{netip.MustParseAddr("140.82.113.4")}, nil
+			}
+			return []netip.Addr{netip.MustParseAddr("140.82.114.4")}, nil
+		}),
+		hostnameLookups: newHostnameLookupCache(5 * time.Minute),
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("first applyWatchlist() error: %v", err)
+	}
+	if err := d.refreshResolvedNetworkState(time.Unix(1710000001, 0).UTC()); err != nil {
+		t.Fatalf("first refreshResolvedNetworkState() error: %v", err)
+	}
+	if err := d.refreshResolvedNetworkState(time.Unix(1710000002, 0).UTC()); err != nil {
+		t.Fatalf("second refreshResolvedNetworkState() error: %v", err)
+	}
+
+	if len(d.executableNetCache) == 0 {
+		t.Fatal("expected executable network policies after refresh")
+	}
+	found := false
+	for key := range d.executableNetCache {
+		if key.ip == "140.82.114.4" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("expected refreshed executable network policies to include 140.82.114.4")
+	}
+}
+
+func TestRefreshResolvedNetworkStateDedupesHostnameLookups(t *testing.T) {
+	dir := t.TempDir()
+	executablePathA := filepath.Join(dir, "curl-a")
+	executablePathB := filepath.Join(dir, "curl-b")
+	for _, path := range []string{executablePathA, executablePathB} {
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+			t.Fatalf("WriteFile(%s): %v", path, err)
+		}
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	for _, executable := range []string{executablePathA, executablePathB} {
+		if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+			Executable: executable,
+			Decision:   "deny",
+		}); err != nil {
+			t.Fatalf("AddRule(%s) error: %v", executable, err)
+		}
+	}
+
+	loader := &fakeLoader{}
+	resolver := &countingNetIPResolver{
+		records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.114.4")}},
+	}
+	d := &Daemon{
+		store:           store,
+		loader:          loader,
+		dnsResolver:     resolver,
+		hostnameLookups: newHostnameLookupCache(5 * time.Minute),
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+	if err := d.refreshResolvedNetworkState(time.Unix(1710000001, 0).UTC()); err != nil {
+		t.Fatalf("refreshResolvedNetworkState() error: %v", err)
+	}
+
+	if resolver.LookupCount("github.com") != 1 {
+		t.Fatalf("LookupNetIP(github.com) called %d times, want 1", resolver.LookupCount("github.com"))
+	}
+	if len(loader.networkWatchlist) != 1 {
+		t.Fatalf("expected 1 network watch entry, got %d", len(loader.networkWatchlist))
+	}
+	if len(loader.executableNetPolicies) != 2 {
+		t.Fatalf("expected 2 executable network policies, got %d", len(loader.executableNetPolicies))
+	}
+}
+
+func TestRefreshResolvedNetworkStateResyncsPromptedProcessAfterNetworkRuleChange(t *testing.T) {
+	dir := t.TempDir()
+	executablePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable() error: %v", err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule(deny) error: %v", err)
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:                    store,
+		loader:                   loader,
+		dnsResolver:              fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.113.4")}}},
+		hostnameLookups:          newHostnameLookupCache(5 * time.Minute),
+		networkWatchCache:        make(map[networkWatchCacheKey]struct{}),
+		networkWatchHosts:        make(map[string]map[uint16]struct{}),
+		hostnameWatchCache:       make(map[hostnameTemplateCacheKey]struct{}),
+		hostnamePolicyCache:      make(map[hostnamePolicyTemplateCacheKey]uint8),
+		executableNetCache:       make(map[executableNetworkPolicyCacheKey]uint8),
+		resolvedNetworkRefreshCh: make(chan struct{}, 1),
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("initial applyWatchlist() error: %v", err)
+	}
+	if err := d.refreshResolvedNetworkState(time.Unix(1710000001, 0).UTC()); err != nil {
+		t.Fatalf("initial refreshResolvedNetworkState() error: %v", err)
+	}
+
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "allow",
+	}); err != nil {
+		t.Fatalf("AddRule(allow) error: %v", err)
+	}
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("allow applyWatchlist() error: %v", err)
+	}
+	if err := d.refreshResolvedNetworkState(time.Unix(1710000002, 0).UTC()); err != nil {
+		t.Fatalf("allow refreshResolvedNetworkState() error: %v", err)
+	}
+
+	pid := uint32(os.Getpid())
+	d.applyRule(watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "allow",
+	}, events.Event{
+		Type:            events.NetworkConnect,
+		PID:             pid,
+		TGID:            pid,
+		Executable:      executablePath,
+		DestinationHost: "github.com",
+		DestinationIP:   "140.82.113.4",
+		DestinationPort: 443,
+	})
+
+	if len(loader.networkPolicies) == 0 {
+		t.Fatal("expected prompt allow to preload a per-PID network policy")
+	}
+	last := loader.networkPolicies[len(loader.networkPolicies)-1]
+	if last.tgid != pid || last.ip != "140.82.113.4" || last.port != 443 || last.decision != bpf.DecisionAllow {
+		t.Fatalf("unexpected prompt allow policy: %+v", last)
+	}
+
+	beforeResync := len(loader.networkPolicies)
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule(revert deny) error: %v", err)
+	}
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("deny applyWatchlist() error: %v", err)
+	}
+	if err := d.refreshResolvedNetworkState(time.Unix(1710000003, 0).UTC()); err != nil {
+		t.Fatalf("deny refreshResolvedNetworkState() error: %v", err)
+	}
+
+	if len(loader.removedNetworks) == 0 || loader.removedNetworks[len(loader.removedNetworks)-1] != pid {
+		t.Fatalf("removedNetworks = %v, want trailing pid %d", loader.removedNetworks, pid)
+	}
+	if len(loader.networkPolicies) <= beforeResync {
+		t.Fatalf("expected resync to add a fresh deny policy, still have %d policy calls", len(loader.networkPolicies))
+	}
+
+	foundDeny := false
+	for _, policy := range loader.networkPolicies[beforeResync:] {
+		if policy.tgid == pid && policy.ip == "140.82.113.4" && policy.port == 443 && policy.decision == bpf.DecisionDeny {
+			foundDeny = true
+			break
+		}
+	}
+	if !foundDeny {
+		t.Fatalf("network policies after resync = %+v, want deny for pid %d", loader.networkPolicies[beforeResync:], pid)
+	}
+}
+
+func TestRefreshResolvedNetworkLoopRunsInitialRefreshImmediately(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: "/opt/brave-bin/brave",
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	loader := &fakeLoader{}
+	resolver := &countingNetIPResolver{
+		records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.114.4")}},
+	}
+	d := &Daemon{
+		store:                          store,
+		loader:                         loader,
+		dnsResolver:                    resolver,
+		hostnameLookups:                newHostnameLookupCache(5 * time.Minute),
+		resolvedNetworkRefreshCh:       make(chan struct{}, 1),
+		resolvedNetworkRefreshInterval: 0,
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		d.refreshResolvedNetworkLoop(ctx)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if resolver.LookupCount("github.com") > 0 {
+			cancel()
+			<-done
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+	<-done
+	t.Fatal("expected refreshResolvedNetworkLoop() to perform an initial refresh immediately")
+}
+
+func executableKernelDeviceForTest(t *testing.T, path string) uint32 {
+	t.Helper()
+
+	manager := watchlist.NewManager(userctx.RealHomeDir())
+	entries, err := manager.ResolveGlobs([]string{path})
+	if err != nil {
+		t.Fatalf("ResolveGlobs(%s) error: %v", path, err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("ResolveGlobs(%s) returned %d entries, want 1", path, len(entries))
+	}
+	return entries[0].Dev
+}
+
+func TestExecutableIdentityUsesKernelMountDevice(t *testing.T) {
+	const path = "/usr/bin/curl"
+
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			t.Skipf("%s not present", path)
+		}
+		t.Fatalf("Stat(%s) error: %v", path, err)
+	}
+	sys, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("expected Stat_t for %s, got %T", path, info.Sys())
+	}
+
+	expectedDev := executableKernelDeviceForTest(t, path)
+	if expectedDev == uint32(sys.Dev) {
+		t.Skipf("%s does not reproduce stat.Dev/kernelDev mismatch on this machine", path)
+	}
+
+	gotDev, gotInode, ok := executableIdentity(path)
+	if !ok {
+		t.Fatalf("executableIdentity(%s) reported missing identity", path)
+	}
+	if gotDev != expectedDev {
+		t.Fatalf("dev = %d, want %d", gotDev, expectedDev)
+	}
+	if gotInode != sys.Ino {
+		t.Fatalf("inode = %d, want %d", gotInode, sys.Ino)
 	}
 }
 
@@ -850,6 +1512,63 @@ func TestRefreshWatchlistLoopReappliesChangedWatchlist(t *testing.T) {
 	cancel()
 	<-done
 	t.Fatal("expected periodic watchlist refresh to apply updated watchlist")
+}
+
+func TestLoadWatchlistReloadsExternalNetworkRuleChange(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "watchlist.yaml")
+
+	store, err := watchlist.NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	if err := store.Save(watchlist.Watchlist{
+		Network: []watchlist.WatchlistEntry{{Destination: "github.com:443"}},
+	}); err != nil {
+		t.Fatalf("Save(initial) error: %v", err)
+	}
+
+	d := &Daemon{
+		configDir:                dir,
+		store:                    store,
+		watchlistRefreshInterval: 20 * time.Millisecond,
+	}
+	if err := d.loadWatchlist(); err != nil {
+		t.Fatalf("loadWatchlist(initial) error: %v", err)
+	}
+
+	event := &events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/opt/brave-bin/brave",
+		DestinationHost: "github.com",
+		DestinationIP:   "140.82.112.3",
+		DestinationPort: 443,
+	}
+	if got := d.resolveNetworkAccessDecision(event); got != "pending" {
+		t.Fatalf("resolveNetworkAccessDecision(initial) = %q, want %q", got, "pending")
+	}
+
+	external, err := watchlist.NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore(external) error: %v", err)
+	}
+	entry, _, err := external.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := external.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: "*",
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	if err := d.loadWatchlist(); err != nil {
+		t.Fatalf("loadWatchlist(reload) error: %v", err)
+	}
+	if got := d.resolveNetworkAccessDecision(event); got != "denied" {
+		t.Fatalf("resolveNetworkAccessDecision(reload) = %q, want %q", got, "denied")
+	}
 }
 
 func TestRecordFileReadTaintMarksEventAndPersistsState(t *testing.T) {
@@ -1124,6 +1843,183 @@ func TestPrepareNetworkEventRetainsExplicitDecisionForUntaintedProcess(t *testin
 	}
 }
 
+func TestPrepareNetworkEventKeepsWatchedAllowedEventAllowed(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	if err := store.Save(watchlist.Watchlist{
+		Network: []watchlist.WatchlistEntry{{Destination: "github.com:443"}},
+	}); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+
+	d := &Daemon{
+		store:      store,
+		taintGraph: taint.NewGraph(taint.DefaultClassifier{}),
+	}
+	event := events.Event{
+		Type:            events.NetworkConnect,
+		PID:             2763,
+		Executable:      "/opt/brave-bin/brave",
+		DestinationHost: "github.com",
+		DestinationIP:   "140.82.112.3",
+		DestinationPort: 443,
+		Decision:        "allowed",
+	}
+
+	if ok := d.prepareNetworkEvent(&event, time.Unix(1710000001, 0).UTC()); !ok {
+		t.Fatal("expected watched allowed network event to be retained")
+	}
+	if event.Decision != "allowed" {
+		t.Fatalf("Decision = %q, want %q", event.Decision, "allowed")
+	}
+}
+
+func TestPrepareNetworkEventAnnotatesHostnameFromWatchlistIPFallback(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: "/opt/brave-bin/brave",
+		Decision:   "allow",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	d := &Daemon{
+		store: store,
+		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{
+			"github.com": {netip.MustParseAddr("140.82.112.4")},
+		}},
+	}
+
+	event := events.Event{
+		Type:            events.NetworkConnect,
+		PID:             2763,
+		Executable:      "/opt/brave-bin/brave",
+		DestinationIP:   "140.82.112.4",
+		DestinationPort: 443,
+		Decision:        "allowed",
+	}
+
+	if ok := d.prepareNetworkEvent(&event, time.Unix(1710000001, 0).UTC()); !ok {
+		t.Fatal("expected explicit allowed network event to be retained")
+	}
+	if event.DestinationHost != "github.com" {
+		t.Fatalf("DestinationHost = %q, want %q", event.DestinationHost, "github.com")
+	}
+}
+
+func TestPrepareNetworkEventOverridesExplicitAllowWithWatchlistDeny(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: "/opt/brave-bin/brave",
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	d := &Daemon{store: store}
+	event := events.Event{
+		Type:            events.NetworkConnect,
+		PID:             2763,
+		Executable:      "/opt/brave-bin/brave",
+		DestinationHost: "github.com",
+		DestinationIP:   "140.82.114.4",
+		DestinationPort: 443,
+		Decision:        "allowed",
+	}
+
+	if ok := d.prepareNetworkEvent(&event, time.Unix(1710000001, 0).UTC()); !ok {
+		t.Fatal("expected explicit network event to be retained")
+	}
+	if event.Decision != "denied" {
+		t.Fatalf("Decision = %q, want %q", event.Decision, "denied")
+	}
+}
+
+func TestResolveNetworkAccessDecisionMatchesIPRuleWhenHostnamePresent(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	hostEntry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry(host) error: %v", err)
+	}
+	if _, err := store.AddRule("network", hostEntry.ID, watchlist.Rule{
+		Executable: "/opt/brave-bin/brave",
+		Decision:   "allow",
+	}); err != nil {
+		t.Fatalf("AddRule(host) error: %v", err)
+	}
+	ipEntry, _, err := store.FindOrCreateEntry("network", "", "140.82.112.4:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry(ip) error: %v", err)
+	}
+	if _, err := store.AddRule("network", ipEntry.ID, watchlist.Rule{
+		Executable: "/opt/brave-bin/brave",
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule(ip) error: %v", err)
+	}
+
+	d := &Daemon{store: store}
+	event := &events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/opt/brave-bin/brave",
+		DestinationHost: "github.com",
+		DestinationIP:   "140.82.112.4",
+		DestinationPort: 443,
+	}
+
+	if got := d.resolveNetworkAccessDecision(event); got != "denied" {
+		t.Fatalf("resolveNetworkAccessDecision() = %q, want %q", got, "denied")
+	}
+}
+
+func TestNetworkEventLogDestinationPrefersHostname(t *testing.T) {
+	event := events.Event{
+		Type:            events.NetworkConnect,
+		DestinationHost: "github.com",
+		DestinationIP:   "140.82.112.4",
+		DestinationPort: 443,
+	}
+
+	if got := networkEventLogDestination(event); got != "github.com:443 (140.82.112.4)" {
+		t.Fatalf("networkEventLogDestination() = %q, want %q", got, "github.com:443 (140.82.112.4)")
+	}
+}
+
+func TestNetworkEventLogDestinationFallsBackToIP(t *testing.T) {
+	event := events.Event{
+		Type:            events.NetworkConnect,
+		DestinationIP:   "140.82.112.4",
+		DestinationPort: 443,
+	}
+
+	if got := networkEventLogDestination(event); got != "140.82.112.4:443" {
+		t.Fatalf("networkEventLogDestination() = %q, want %q", got, "140.82.112.4:443")
+	}
+}
+
 func TestPrepareNetworkEventDropsUntaintedPendingEvent(t *testing.T) {
 	d := &Daemon{taintGraph: taint.NewGraph(taint.DefaultClassifier{})}
 	event := events.Event{
@@ -1259,6 +2155,28 @@ func TestApplyRuleSetsNetworkPolicyForPromptedEvent(t *testing.T) {
 	got := loader.networkPolicies[0]
 	if got.tgid != 600 || got.ip != "8.8.8.8" || got.port != 443 || got.decision != bpf.DecisionAllow {
 		t.Fatalf("unexpected network policy call: %+v", got)
+	}
+}
+
+func TestApplyRuleDoesNotMarkPromptedNetworkProcessTainted(t *testing.T) {
+	loader := &fakeLoader{}
+	d := &Daemon{loader: loader}
+
+	d.applyRule(watchlist.Rule{
+		Decision: "allow",
+	}, events.Event{
+		Type:            events.NetworkConnect,
+		PID:             600,
+		TGID:            600,
+		DestinationIP:   "8.8.8.8",
+		DestinationPort: 443,
+	})
+
+	if len(loader.networkPolicies) != 1 {
+		t.Fatalf("expected 1 network policy call, got %d", len(loader.networkPolicies))
+	}
+	if len(loader.taintedPIDs) != 0 {
+		t.Fatalf("taintedPIDs = %v, want none", loader.taintedPIDs)
 	}
 }
 
@@ -1575,4 +2493,30 @@ type fakeNetIPResolver struct {
 
 func (f fakeNetIPResolver) LookupNetIP(_ context.Context, _ string, host string) ([]netip.Addr, error) {
 	return f.records[host], nil
+}
+
+type countingNetIPResolver struct {
+	records map[string][]netip.Addr
+	counts  map[string]int
+}
+
+func (r *countingNetIPResolver) LookupNetIP(_ context.Context, _ string, host string) ([]netip.Addr, error) {
+	if r.counts == nil {
+		r.counts = make(map[string]int)
+	}
+	r.counts[host]++
+	return r.records[host], nil
+}
+
+func (r *countingNetIPResolver) LookupCount(host string) int {
+	if r == nil || r.counts == nil {
+		return 0
+	}
+	return r.counts[host]
+}
+
+type fakeNetIPResolverFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
+func (f fakeNetIPResolverFunc) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	return f(ctx, network, host)
 }

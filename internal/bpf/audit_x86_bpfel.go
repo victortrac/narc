@@ -18,6 +18,34 @@ type auditCreateIntent struct {
 	Path [256]int8
 }
 
+type auditExecutableHostnamePolicyKey struct {
+	_        structs.HostLayout
+	Dev      uint32
+	Pad      uint32
+	Inode    uint64
+	Port     uint16
+	_        [6]byte
+	HostHash uint64
+}
+
+type auditExecutableNetworkPolicyKey struct {
+	_      structs.HostLayout
+	Dev    uint32
+	Pad    uint32
+	Inode  uint64
+	Family uint16
+	Port   uint16
+	Addr   [16]uint8
+	_      [4]byte
+}
+
+type auditHostnameWatchKey struct {
+	_        structs.HostLayout
+	Port     uint16
+	_        [6]byte
+	HostHash uint64
+}
+
 type auditInodeKey struct {
 	_     structs.HostLayout
 	Dev   uint32
@@ -38,6 +66,14 @@ type auditNetworkWatchKey struct {
 	Family uint16
 	Port   uint16
 	Addr   [16]uint8
+}
+
+type auditPendingDnsLookup struct {
+	_     structs.HostLayout
+	Respp uint64
+	Port  uint16
+	Host  [256]int8
+	_     [6]byte
 }
 
 type auditPolicyKey struct {
@@ -90,31 +126,36 @@ type auditSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type auditProgramSpecs struct {
-	AuditEnterOpenat   *ebpf.ProgramSpec `ebpf:"audit_enter_openat"`
-	AuditExitOpenat    *ebpf.ProgramSpec `ebpf:"audit_exit_openat"`
-	AuditFileOpen      *ebpf.ProgramSpec `ebpf:"audit_file_open"`
-	AuditGetaddrinfo   *ebpf.ProgramSpec `ebpf:"audit_getaddrinfo"`
-	AuditProcessExec   *ebpf.ProgramSpec `ebpf:"audit_process_exec"`
-	AuditProcessExit   *ebpf.ProgramSpec `ebpf:"audit_process_exit"`
-	AuditSocketConnect *ebpf.ProgramSpec `ebpf:"audit_socket_connect"`
+	AuditEnterOpenat    *ebpf.ProgramSpec `ebpf:"audit_enter_openat"`
+	AuditExitOpenat     *ebpf.ProgramSpec `ebpf:"audit_exit_openat"`
+	AuditFileOpen       *ebpf.ProgramSpec `ebpf:"audit_file_open"`
+	AuditGetaddrinfo    *ebpf.ProgramSpec `ebpf:"audit_getaddrinfo"`
+	AuditGetaddrinfoRet *ebpf.ProgramSpec `ebpf:"audit_getaddrinfo_ret"`
+	AuditProcessExec    *ebpf.ProgramSpec `ebpf:"audit_process_exec"`
+	AuditProcessExit    *ebpf.ProgramSpec `ebpf:"audit_process_exit"`
+	AuditSocketConnect  *ebpf.ProgramSpec `ebpf:"audit_socket_connect"`
 }
 
 // auditMapSpecs contains maps before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type auditMapSpecs struct {
-	CreateEvents     *ebpf.MapSpec `ebpf:"create_events"`
-	DnsLookupEvents  *ebpf.MapSpec `ebpf:"dns_lookup_events"`
-	Events           *ebpf.MapSpec `ebpf:"events"`
-	ExecEvents       *ebpf.MapSpec `ebpf:"exec_events"`
-	ExitEvents       *ebpf.MapSpec `ebpf:"exit_events"`
-	FilePolicy       *ebpf.MapSpec `ebpf:"file_policy"`
-	NetworkEvents    *ebpf.MapSpec `ebpf:"network_events"`
-	NetworkPolicy    *ebpf.MapSpec `ebpf:"network_policy"`
-	NetworkWatchlist *ebpf.MapSpec `ebpf:"network_watchlist"`
-	PendingCreates   *ebpf.MapSpec `ebpf:"pending_creates"`
-	SensitiveInodes  *ebpf.MapSpec `ebpf:"sensitive_inodes"`
-	TaintedPids      *ebpf.MapSpec `ebpf:"tainted_pids"`
+	CreateEvents             *ebpf.MapSpec `ebpf:"create_events"`
+	DnsLookupEvents          *ebpf.MapSpec `ebpf:"dns_lookup_events"`
+	Events                   *ebpf.MapSpec `ebpf:"events"`
+	ExecEvents               *ebpf.MapSpec `ebpf:"exec_events"`
+	ExecutableHostnamePolicy *ebpf.MapSpec `ebpf:"executable_hostname_policy"`
+	ExecutableNetworkPolicy  *ebpf.MapSpec `ebpf:"executable_network_policy"`
+	ExitEvents               *ebpf.MapSpec `ebpf:"exit_events"`
+	FilePolicy               *ebpf.MapSpec `ebpf:"file_policy"`
+	HostnameWatchlist        *ebpf.MapSpec `ebpf:"hostname_watchlist"`
+	NetworkEvents            *ebpf.MapSpec `ebpf:"network_events"`
+	NetworkPolicy            *ebpf.MapSpec `ebpf:"network_policy"`
+	NetworkWatchlist         *ebpf.MapSpec `ebpf:"network_watchlist"`
+	PendingCreates           *ebpf.MapSpec `ebpf:"pending_creates"`
+	PendingDnsLookups        *ebpf.MapSpec `ebpf:"pending_dns_lookups"`
+	SensitiveInodes          *ebpf.MapSpec `ebpf:"sensitive_inodes"`
+	TaintedPids              *ebpf.MapSpec `ebpf:"tainted_pids"`
 }
 
 // auditVariableSpecs contains global variables before they are loaded into the kernel.
@@ -143,18 +184,22 @@ func (o *auditObjects) Close() error {
 //
 // It can be passed to loadAuditObjects or ebpf.CollectionSpec.LoadAndAssign.
 type auditMaps struct {
-	CreateEvents     *ebpf.Map `ebpf:"create_events"`
-	DnsLookupEvents  *ebpf.Map `ebpf:"dns_lookup_events"`
-	Events           *ebpf.Map `ebpf:"events"`
-	ExecEvents       *ebpf.Map `ebpf:"exec_events"`
-	ExitEvents       *ebpf.Map `ebpf:"exit_events"`
-	FilePolicy       *ebpf.Map `ebpf:"file_policy"`
-	NetworkEvents    *ebpf.Map `ebpf:"network_events"`
-	NetworkPolicy    *ebpf.Map `ebpf:"network_policy"`
-	NetworkWatchlist *ebpf.Map `ebpf:"network_watchlist"`
-	PendingCreates   *ebpf.Map `ebpf:"pending_creates"`
-	SensitiveInodes  *ebpf.Map `ebpf:"sensitive_inodes"`
-	TaintedPids      *ebpf.Map `ebpf:"tainted_pids"`
+	CreateEvents             *ebpf.Map `ebpf:"create_events"`
+	DnsLookupEvents          *ebpf.Map `ebpf:"dns_lookup_events"`
+	Events                   *ebpf.Map `ebpf:"events"`
+	ExecEvents               *ebpf.Map `ebpf:"exec_events"`
+	ExecutableHostnamePolicy *ebpf.Map `ebpf:"executable_hostname_policy"`
+	ExecutableNetworkPolicy  *ebpf.Map `ebpf:"executable_network_policy"`
+	ExitEvents               *ebpf.Map `ebpf:"exit_events"`
+	FilePolicy               *ebpf.Map `ebpf:"file_policy"`
+	HostnameWatchlist        *ebpf.Map `ebpf:"hostname_watchlist"`
+	NetworkEvents            *ebpf.Map `ebpf:"network_events"`
+	NetworkPolicy            *ebpf.Map `ebpf:"network_policy"`
+	NetworkWatchlist         *ebpf.Map `ebpf:"network_watchlist"`
+	PendingCreates           *ebpf.Map `ebpf:"pending_creates"`
+	PendingDnsLookups        *ebpf.Map `ebpf:"pending_dns_lookups"`
+	SensitiveInodes          *ebpf.Map `ebpf:"sensitive_inodes"`
+	TaintedPids              *ebpf.Map `ebpf:"tainted_pids"`
 }
 
 func (m *auditMaps) Close() error {
@@ -163,12 +208,16 @@ func (m *auditMaps) Close() error {
 		m.DnsLookupEvents,
 		m.Events,
 		m.ExecEvents,
+		m.ExecutableHostnamePolicy,
+		m.ExecutableNetworkPolicy,
 		m.ExitEvents,
 		m.FilePolicy,
+		m.HostnameWatchlist,
 		m.NetworkEvents,
 		m.NetworkPolicy,
 		m.NetworkWatchlist,
 		m.PendingCreates,
+		m.PendingDnsLookups,
 		m.SensitiveInodes,
 		m.TaintedPids,
 	)
@@ -184,13 +233,14 @@ type auditVariables struct {
 //
 // It can be passed to loadAuditObjects or ebpf.CollectionSpec.LoadAndAssign.
 type auditPrograms struct {
-	AuditEnterOpenat   *ebpf.Program `ebpf:"audit_enter_openat"`
-	AuditExitOpenat    *ebpf.Program `ebpf:"audit_exit_openat"`
-	AuditFileOpen      *ebpf.Program `ebpf:"audit_file_open"`
-	AuditGetaddrinfo   *ebpf.Program `ebpf:"audit_getaddrinfo"`
-	AuditProcessExec   *ebpf.Program `ebpf:"audit_process_exec"`
-	AuditProcessExit   *ebpf.Program `ebpf:"audit_process_exit"`
-	AuditSocketConnect *ebpf.Program `ebpf:"audit_socket_connect"`
+	AuditEnterOpenat    *ebpf.Program `ebpf:"audit_enter_openat"`
+	AuditExitOpenat     *ebpf.Program `ebpf:"audit_exit_openat"`
+	AuditFileOpen       *ebpf.Program `ebpf:"audit_file_open"`
+	AuditGetaddrinfo    *ebpf.Program `ebpf:"audit_getaddrinfo"`
+	AuditGetaddrinfoRet *ebpf.Program `ebpf:"audit_getaddrinfo_ret"`
+	AuditProcessExec    *ebpf.Program `ebpf:"audit_process_exec"`
+	AuditProcessExit    *ebpf.Program `ebpf:"audit_process_exit"`
+	AuditSocketConnect  *ebpf.Program `ebpf:"audit_socket_connect"`
 }
 
 func (p *auditPrograms) Close() error {
@@ -199,6 +249,7 @@ func (p *auditPrograms) Close() error {
 		p.AuditExitOpenat,
 		p.AuditFileOpen,
 		p.AuditGetaddrinfo,
+		p.AuditGetaddrinfoRet,
 		p.AuditProcessExec,
 		p.AuditProcessExit,
 		p.AuditSocketConnect,

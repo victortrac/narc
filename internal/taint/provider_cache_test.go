@@ -18,8 +18,8 @@ func (f fakeResolver) LookupNetIP(_ context.Context, _ string, host string) ([]n
 func TestProviderCacheRefreshAndMatchProvider(t *testing.T) {
 	cache := NewProviderCache(fakeResolver{
 		records: map[string][]netip.Addr{
-			"sts.amazonaws.com":              {netip.MustParseAddr("3.5.140.1")},
-			"secretmanager.googleapis.com":   {netip.MustParseAddr("34.149.1.10")},
+			"sts.amazonaws.com":            {netip.MustParseAddr("3.5.140.1")},
+			"secretmanager.googleapis.com": {netip.MustParseAddr("34.149.1.10")},
 		},
 	}, map[string][]string{
 		"aws": {"sts.amazonaws.com"},
@@ -82,5 +82,35 @@ func TestFallbackResolverUsesNextResolverOnFailure(t *testing.T) {
 	}
 	if len(addrs) != 1 || addrs[0].String() != "3.5.140.1" {
 		t.Fatalf("LookupNetIP() = %v, want [3.5.140.1]", addrs)
+	}
+}
+
+func TestAggregatingResolverMergesSuccessfulResults(t *testing.T) {
+	resolver := aggregatingResolver{
+		resolvers: []NetIPResolver{
+			resolverFunc(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("140.82.112.4")}, nil
+			}),
+			resolverFunc(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("140.82.113.4"), netip.MustParseAddr("140.82.112.4")}, nil
+			}),
+		},
+	}
+
+	addrs, err := resolver.LookupNetIP(context.Background(), "ip", "github.com")
+	if err != nil {
+		t.Fatalf("LookupNetIP() error: %v", err)
+	}
+	if len(addrs) != 2 {
+		t.Fatalf("LookupNetIP() returned %d addrs, want 2", len(addrs))
+	}
+	got := map[string]bool{}
+	for _, addr := range addrs {
+		got[addr.String()] = true
+	}
+	for _, want := range []string{"140.82.112.4", "140.82.113.4"} {
+		if !got[want] {
+			t.Fatalf("LookupNetIP() missing %s from %v", want, addrs)
+		}
 	}
 }

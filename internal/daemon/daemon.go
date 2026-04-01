@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -60,8 +62,14 @@ type eventLoader interface {
 	RemoveSensitiveInode(dev uint32, inode uint64) error
 	SetPolicy(pidTgid uint64, dev uint32, inode uint64, decision uint8) error
 	SetNetworkPolicy(tgid uint32, family uint16, ip string, port uint16, decision uint8) error
+	SetExecutableNetworkPolicy(dev uint32, inode uint64, family uint16, ip string, port uint16, decision uint8) error
+	DeleteExecutableNetworkPolicy(dev uint32, inode uint64, family uint16, ip string, port uint16) error
 	SetNetworkWatch(family uint16, ip string, port uint16) error
 	DeleteNetworkWatch(family uint16, ip string, port uint16) error
+	SetHostnameWatch(host string, port uint16) error
+	DeleteHostnameWatch(host string, port uint16) error
+	SetExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16, decision uint8) error
+	DeleteExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16) error
 	AddTaintedProcess(tgid uint32) error
 	RemoveTaintedProcess(tgid uint32) error
 	DeletePoliciesForPID(pidTgid uint64) error
@@ -81,38 +89,79 @@ func newInodeCacheKey(dev uint32, inode uint64) inodeCacheKey {
 
 // Daemon wires all components together.
 type Daemon struct {
-	config                   config.Config
-	configDir                string
-	token                    string
-	store                    *watchlist.Store
-	silenceStore             *review.Store
-	processor                *events.Processor
-	watcher                  *watchlist.Manager
-	loader                   eventLoader
-	server                   *api.Server
-	notifier                 promptNotifier
-	cancel                   context.CancelFunc
-	taintStore               *taint.Store
-	taintGraph               *taint.Graph
-	providerCache            *taint.ProviderCache
-	dnsResolver              taint.NetIPResolver
-	hostnameLookups          *hostnameLookupCache
-	providerRefresh          func(context.Context) error
-	providerRefreshInterval  time.Duration
-	watchlistRefreshInterval time.Duration
-	parentPIDLookup          func(uint32) (uint32, error)
+	config                         config.Config
+	configDir                      string
+	token                          string
+	store                          *watchlist.Store
+	silenceStore                   *review.Store
+	processor                      *events.Processor
+	watcher                        *watchlist.Manager
+	loader                         eventLoader
+	server                         *api.Server
+	notifier                       promptNotifier
+	cancel                         context.CancelFunc
+	taintStore                     *taint.Store
+	taintGraph                     *taint.Graph
+	providerCache                  *taint.ProviderCache
+	dnsResolver                    taint.NetIPResolver
+	hostnameLookups                *hostnameLookupCache
+	providerRefresh                func(context.Context) error
+	providerRefreshInterval        time.Duration
+	resolvedNetworkRefreshInterval time.Duration
+	watchlistRefreshInterval       time.Duration
+	parentPIDLookup                func(uint32) (uint32, error)
 	// (dev,inode) -> path, protected by inodeMu
-	inodeMu           sync.RWMutex
-	inodeCache        map[inodeCacheKey]string
-	networkWatchMu    sync.RWMutex
-	networkWatchCache map[networkWatchCacheKey]struct{}
-	networkWatchHosts map[string]map[uint16]struct{}
+	inodeMu                  sync.RWMutex
+	inodeCache               map[inodeCacheKey]string
+	networkWatchMu           sync.RWMutex
+	networkWatchCache        map[networkWatchCacheKey]struct{}
+	networkWatchHosts        map[string]map[uint16]struct{}
+	hostnameWatchCache       map[hostnameTemplateCacheKey]struct{}
+	hostnamePolicyCache      map[hostnamePolicyTemplateCacheKey]uint8
+	executableNetCache       map[executableNetworkPolicyCacheKey]uint8
+	promptedNetworkMu        sync.RWMutex
+	promptedNetworkProcesses map[uint32]promptedNetworkProcessState
+	networkWatchlistSig      string
+	networkResyncPending     bool
+	resolvedNetworkPrimed    bool
+	resolvedNetworkRefreshCh chan struct{}
 }
 
 type networkWatchCacheKey struct {
 	family uint16
 	ip     string
 	port   uint16
+}
+
+type hostnameTemplateCacheKey struct {
+	host string
+	port uint16
+}
+
+type hostnamePolicyTemplateCacheKey struct {
+	host  string
+	port  uint16
+	dev   uint32
+	inode uint64
+}
+
+type executableNetworkPolicyCacheKey struct {
+	dev    uint32
+	inode  uint64
+	family uint16
+	ip     string
+	port   uint16
+}
+
+type promptedNetworkProcessState struct {
+	executable        string
+	ephemeralPolicies []ephemeralPromptedNetworkPolicy
+}
+
+type ephemeralPromptedNetworkPolicy struct {
+	decision uint8
+	expires  time.Time
+	targets  []resolvedNetworkTarget
 }
 
 var defaultProviderDomains = map[string][]string{
@@ -179,25 +228,29 @@ func New(opts Options) (*Daemon, error) {
 	inodeCache := make(map[inodeCacheKey]string)
 
 	d := &Daemon{
-		config:                   cfg,
-		configDir:                configDir,
-		token:                    token,
-		store:                    store,
-		silenceStore:             silenceStore,
-		taintStore:               taintStore,
-		processor:                proc,
-		watcher:                  watchlist.NewManager(userctx.RealHomeDir()),
-		taintGraph:               taint.NewGraphWithState(taint.DefaultClassifier{}, taintState),
-		providerCache:            taint.NewProviderCache(resolver, defaultProviderDomains),
-		dnsResolver:              resolver,
-		hostnameLookups:          newHostnameLookupCache(5 * time.Minute),
-		providerRefresh:          nil,
-		providerRefreshInterval:  15 * time.Minute,
-		watchlistRefreshInterval: 15 * time.Second,
-		parentPIDLookup:          readParentPID,
-		inodeCache:               inodeCache,
-		networkWatchCache:        make(map[networkWatchCacheKey]struct{}),
-		networkWatchHosts:        make(map[string]map[uint16]struct{}),
+		config:                         cfg,
+		configDir:                      configDir,
+		token:                          token,
+		store:                          store,
+		silenceStore:                   silenceStore,
+		taintStore:                     taintStore,
+		processor:                      proc,
+		watcher:                        watchlist.NewManager(userctx.RealHomeDir()),
+		taintGraph:                     taint.NewGraphWithState(taint.DefaultClassifier{}, taintState),
+		providerCache:                  taint.NewProviderCache(resolver, defaultProviderDomains),
+		dnsResolver:                    resolver,
+		hostnameLookups:                newHostnameLookupCache(5 * time.Minute),
+		providerRefresh:                nil,
+		providerRefreshInterval:        15 * time.Minute,
+		resolvedNetworkRefreshInterval: 15 * time.Second,
+		watchlistRefreshInterval:       15 * time.Second,
+		parentPIDLookup:                readParentPID,
+		inodeCache:                     inodeCache,
+		networkWatchCache:              make(map[networkWatchCacheKey]struct{}),
+		networkWatchHosts:              make(map[string]map[uint16]struct{}),
+		executableNetCache:             make(map[executableNetworkPolicyCacheKey]uint8),
+		promptedNetworkProcesses:       make(map[uint32]promptedNetworkProcessState),
+		resolvedNetworkRefreshCh:       make(chan struct{}, 1),
 	}
 	if d.providerCache != nil {
 		d.providerRefresh = d.providerCache.Refresh
@@ -277,6 +330,14 @@ func Run(ctx context.Context, d *Daemon, noBPF bool) error {
 		d.loader = loader
 
 		d.syncAllTaintedProcesses()
+	}
+	if err := d.loadWatchlist(); err != nil {
+		log.Printf("warning: loading watchlist: %v", err)
+	}
+	if !noBPF {
+		if err := d.refreshResolvedNetworkState(time.Now()); err != nil {
+			log.Printf("warning: refreshing resolved network state during startup: %v", err)
+		}
 
 		go d.readFileEvents(runCtx)
 		go d.readCreateEvents(runCtx)
@@ -286,9 +347,7 @@ func Run(ctx context.Context, d *Daemon, noBPF bool) error {
 		go d.readExitEvents(runCtx)
 		go d.forwardPrompts(runCtx)
 		go d.refreshProviderCache(runCtx)
-	}
-	if err := d.loadWatchlist(); err != nil {
-		log.Printf("warning: loading watchlist: %v", err)
+		go d.refreshResolvedNetworkLoop(runCtx)
 	}
 	go d.refreshWatchlistLoop(runCtx)
 
@@ -323,6 +382,16 @@ func (d *Daemon) Processor() *events.Processor {
 
 // loadWatchlist loads the watchlist from the store and applies it to the daemon.
 func (d *Daemon) loadWatchlist() error {
+	if d.store == nil {
+		return nil
+	}
+
+	reloadWatchlistStart := time.Now()
+	if err := d.store.Reload(); err != nil {
+		return fmt.Errorf("reloading watchlist: %w", err)
+	}
+	log.Printf("store.Reload completed in %s", time.Since(reloadWatchlistStart))
+
 	loadWatchlistStart := time.Now()
 	wl := d.store.Get()
 	log.Printf("store.Get completed in %s", time.Since(loadWatchlistStart))
@@ -349,6 +418,48 @@ func (d *Daemon) refreshWatchlistLoop(ctx context.Context) {
 			if err := d.loadWatchlist(); err != nil {
 				log.Printf("warning: refreshing watchlist: %v", err)
 			}
+		}
+	}
+}
+
+func (d *Daemon) triggerResolvedNetworkRefresh() {
+	if d.resolvedNetworkRefreshCh == nil {
+		return
+	}
+	select {
+	case d.resolvedNetworkRefreshCh <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) refreshResolvedNetworkLoop(ctx context.Context) {
+	if !d.isResolvedNetworkPrimed() {
+		if err := d.refreshResolvedNetworkState(time.Now()); err != nil {
+			log.Printf("warning: refreshing resolved network state: %v", err)
+		}
+	}
+
+	refreshCh := d.resolvedNetworkRefreshCh
+	var (
+		ticker   *time.Ticker
+		tickerCh <-chan time.Time
+	)
+	if d.resolvedNetworkRefreshInterval > 0 {
+		ticker = time.NewTicker(d.resolvedNetworkRefreshInterval)
+		tickerCh = ticker.C
+		defer ticker.Stop()
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-refreshCh:
+		case <-tickerCh:
+		}
+
+		if err := d.refreshResolvedNetworkState(time.Now()); err != nil {
+			log.Printf("warning: refreshing resolved network state: %v", err)
 		}
 	}
 }
@@ -418,9 +529,334 @@ func (d *Daemon) applyWatchlist(wl watchlist.Watchlist) error {
 			}
 		}
 	}
-	newNetworkWatchCache := d.resolveNetworkWatchEntries(networkWatchResources, time.Now())
 	newNetworkWatchHosts := buildNetworkWatchHosts(networkWatchResources)
+	newHostnameWatchCache := resolveHostnameWatchEntries(networkWatchResources)
+	newHostnamePolicyCache := d.resolveHostnamePolicyTemplates(wl)
+	oldHostnameWatchCache := d.snapshotHostnameWatchCache()
+	oldHostnamePolicyCache := d.snapshotHostnamePolicyCache()
+	if d.loader != nil {
+		for key := range oldHostnameWatchCache {
+			if _, ok := newHostnameWatchCache[key]; ok {
+				continue
+			}
+			if err := d.loader.DeleteHostnameWatch(key.host, key.port); err != nil && !isMissingBPFMapKeyError(err) {
+				return fmt.Errorf("removing hostname watch %s: %w", watchlist.FormatNetworkResource(key.host, key.port), err)
+			}
+		}
+		for key := range newHostnameWatchCache {
+			if _, ok := oldHostnameWatchCache[key]; ok {
+				continue
+			}
+			if err := d.loader.SetHostnameWatch(key.host, key.port); err != nil {
+				return fmt.Errorf("adding hostname watch %s: %w", watchlist.FormatNetworkResource(key.host, key.port), err)
+			}
+		}
+		for key, decision := range oldHostnamePolicyCache {
+			if newDecision, ok := newHostnamePolicyCache[key]; ok && newDecision == decision {
+				continue
+			}
+			if err := d.loader.DeleteExecutableHostnamePolicy(key.dev, key.inode, key.host, key.port); err != nil && !isMissingBPFMapKeyError(err) {
+				return fmt.Errorf("removing hostname policy %s: %w", watchlist.FormatNetworkResource(key.host, key.port), err)
+			}
+		}
+		for key, decision := range newHostnamePolicyCache {
+			if oldDecision, ok := oldHostnamePolicyCache[key]; ok && oldDecision == decision {
+				continue
+			}
+			if err := d.loader.SetExecutableHostnamePolicy(key.dev, key.inode, key.host, key.port, decision); err != nil {
+				return fmt.Errorf("adding hostname policy %s: %w", watchlist.FormatNetworkResource(key.host, key.port), err)
+			}
+		}
+	}
+
+	networkWatchlistSig, err := networkWatchlistSignature(wl)
+	if err != nil {
+		return fmt.Errorf("serializing network watchlist state: %w", err)
+	}
+
+	d.inodeMu.Lock()
+	d.inodeCache = newCache
+	d.inodeMu.Unlock()
+	d.networkWatchMu.Lock()
+	d.networkWatchHosts = newNetworkWatchHosts
+	d.hostnameWatchCache = newHostnameWatchCache
+	d.hostnamePolicyCache = newHostnamePolicyCache
+	d.networkWatchMu.Unlock()
+	d.markPromptedNetworkResyncIfWatchlistChanged(networkWatchlistSig)
+
+	log.Printf("loaded %d sensitive paths from %s", len(entries), config.WatchlistPath(d.configDir))
+	d.triggerResolvedNetworkRefresh()
+
+	return nil
+}
+
+func collectNetworkWatchResources(wl watchlist.Watchlist) []string {
+	resources := append([]string(nil), wl.NetworkDestinations()...)
+	for _, entry := range wl.Executables {
+		for _, r := range entry.Rules {
+			if r.Type == "network" && r.IsEnabled() && !r.IsExpired() && r.Resource != "" {
+				resources = append(resources, r.Resource)
+			}
+		}
+	}
+	return resources
+}
+
+func normalizeUniqueNetworkResources(resources []string) []string {
+	seen := make(map[string]struct{}, len(resources))
+	out := make([]string, 0, len(resources))
+	for _, resource := range resources {
+		normalized, ok := watchlist.NormalizeNetworkResource(resource)
+		if !ok {
+			continue
+		}
+		if _, ok := seen[normalized]; ok {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, normalized)
+	}
+	return out
+}
+
+type networkWatchlistSignaturePayload struct {
+	Network     []networkWatchlistSignatureEntry `json:"network,omitempty"`
+	Executables []networkWatchlistSignatureEntry `json:"executables,omitempty"`
+}
+
+type networkWatchlistSignatureEntry struct {
+	Path        string                           `json:"path,omitempty"`
+	Destination string                           `json:"destination,omitempty"`
+	Rules       []networkWatchlistSignatureRule  `json:"rules,omitempty"`
+}
+
+type networkWatchlistSignatureRule struct {
+	Executable string     `json:"executable,omitempty"`
+	Resource   string     `json:"resource,omitempty"`
+	Type       string     `json:"type,omitempty"`
+	Decision   string     `json:"decision,omitempty"`
+	Order      int        `json:"order,omitempty"`
+	Enabled    *bool      `json:"enabled,omitempty"`
+	Expires    *time.Time `json:"expires,omitempty"`
+}
+
+func networkWatchlistSignature(wl watchlist.Watchlist) (string, error) {
+	payload := networkWatchlistSignaturePayload{
+		Network: make([]networkWatchlistSignatureEntry, 0, len(wl.Network)),
+	}
+	for _, entry := range wl.Network {
+		sigEntry := networkWatchlistSignatureEntry{
+			Destination: entry.Destination,
+			Rules:       make([]networkWatchlistSignatureRule, 0, len(entry.Rules)),
+		}
+		for _, rule := range entry.Rules {
+			sigEntry.Rules = append(sigEntry.Rules, networkWatchlistSignatureRule{
+				Executable: rule.Executable,
+				Resource:   rule.Resource,
+				Type:       rule.Type,
+				Decision:   rule.Decision,
+				Order:      rule.Order,
+				Enabled:    rule.Enabled,
+				Expires:    rule.Expires,
+			})
+		}
+		payload.Network = append(payload.Network, sigEntry)
+	}
+	for _, entry := range wl.Executables {
+		sigEntry := networkWatchlistSignatureEntry{
+			Path:  entry.Path,
+			Rules: make([]networkWatchlistSignatureRule, 0, len(entry.Rules)),
+		}
+		for _, rule := range entry.Rules {
+			if rule.Type != "network" {
+				continue
+			}
+			sigEntry.Rules = append(sigEntry.Rules, networkWatchlistSignatureRule{
+				Executable: rule.Executable,
+				Resource:   rule.Resource,
+				Type:       rule.Type,
+				Decision:   rule.Decision,
+				Order:      rule.Order,
+				Enabled:    rule.Enabled,
+				Expires:    rule.Expires,
+			})
+		}
+		if len(sigEntry.Rules) == 0 {
+			continue
+		}
+		payload.Executables = append(payload.Executables, sigEntry)
+	}
+
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func (d *Daemon) resolveFreshNetworkTargetsByResource(resources []string, when time.Time) map[string][]resolvedNetworkTarget {
+	resources = normalizeUniqueNetworkResources(resources)
+	targetsByResource := make(map[string][]resolvedNetworkTarget, len(resources))
+	hostAddrs := make(map[string][]netip.Addr)
+
+	for _, resource := range resources {
+		host, port, ok := watchlist.ParseNetworkResource(resource)
+		if !ok {
+			continue
+		}
+
+		if family, ok := networkFamily(host); ok {
+			targetsByResource[resource] = []resolvedNetworkTarget{{
+				ip:     host,
+				port:   port,
+				family: family,
+			}}
+			continue
+		}
+
+		addrs, ok := hostAddrs[host]
+		if !ok {
+			addrs = d.freshResolveHostname(host, when)
+			hostAddrs[host] = addrs
+		}
+
+		targets := make([]resolvedNetworkTarget, 0, len(addrs))
+		for _, addr := range addrs {
+			family, ok := networkFamily(addr.String())
+			if !ok {
+				continue
+			}
+			targets = append(targets, resolvedNetworkTarget{
+				ip:     addr.String(),
+				port:   port,
+				family: family,
+			})
+		}
+		targetsByResource[resource] = targets
+	}
+
+	return targetsByResource
+}
+
+func resolveNetworkWatchEntriesFromTargets(targetsByResource map[string][]resolvedNetworkTarget) map[networkWatchCacheKey]struct{} {
+	entries := make(map[networkWatchCacheKey]struct{})
+	for resource, targets := range targetsByResource {
+		if len(targets) == 0 {
+			log.Printf("warning: ignoring unresolved network watchlist entry %q", resource)
+			continue
+		}
+		for _, target := range targets {
+			entries[networkWatchCacheKey{
+				family: target.family,
+				ip:     target.ip,
+				port:   target.port,
+			}] = struct{}{}
+		}
+	}
+	return entries
+}
+
+func (d *Daemon) resolveExecutableNetworkPoliciesFromTargets(wl watchlist.Watchlist, targetsByResource map[string][]resolvedNetworkTarget) map[executableNetworkPolicyCacheKey]uint8 {
+	if d.store == nil {
+		return nil
+	}
+
+	policies := make(map[executableNetworkPolicyCacheKey]uint8)
+	addPolicies := func(resource string, executable string, wildcard bool) {
+		resource, ok := watchlist.NormalizeNetworkResource(resource)
+		if !ok {
+			return
+		}
+
+		targets := targetsByResource[resource]
+		if len(targets) == 0 {
+			return
+		}
+
+		lookupExecutable := executable
+		var (
+			dev   uint32
+			inode uint64
+		)
+		if wildcard {
+			lookupExecutable = "/__narc_wildcard__"
+		} else {
+			var ok bool
+			lookupExecutable, ok = exactExecutablePath(executable)
+			if !ok {
+				return
+			}
+			dev, inode, ok = executableIdentity(lookupExecutable)
+			if !ok {
+				return
+			}
+		}
+
+		rule, found := d.store.LookupRule(lookupExecutable, "network", resource)
+		if !found {
+			return
+		}
+		decision, ok := ruleDecisionValue(rule.Decision)
+		if !ok {
+			return
+		}
+
+		for _, target := range targets {
+			policies[executableNetworkPolicyCacheKey{
+				dev:    dev,
+				inode:  inode,
+				family: target.family,
+				ip:     target.ip,
+				port:   target.port,
+			}] = decision
+		}
+	}
+
+	for _, entry := range wl.Network {
+		for _, rule := range entry.Rules {
+			if !rule.IsEnabled() || rule.IsExpired() {
+				continue
+			}
+			if rule.Executable == "*" {
+				addPolicies(entry.Destination, rule.Executable, true)
+				continue
+			}
+			if _, ok := exactExecutablePath(rule.Executable); ok {
+				addPolicies(entry.Destination, rule.Executable, false)
+			}
+		}
+	}
+
+	for _, entry := range wl.Executables {
+		for _, rule := range entry.Rules {
+			if !rule.IsEnabled() || rule.IsExpired() || rule.Type != "network" {
+				continue
+			}
+			if entry.Path == "*" {
+				addPolicies(rule.Resource, entry.Path, true)
+				continue
+			}
+			if _, ok := exactExecutablePath(entry.Path); ok {
+				addPolicies(rule.Resource, entry.Path, false)
+			}
+		}
+	}
+
+	return policies
+}
+
+func (d *Daemon) refreshResolvedNetworkState(when time.Time) error {
+	if d.store == nil {
+		return nil
+	}
+
+	wl := d.store.Get()
+	targetsByResource := d.resolveFreshNetworkTargetsByResource(collectNetworkWatchResources(wl), when)
+	newNetworkWatchCache := resolveNetworkWatchEntriesFromTargets(targetsByResource)
+	newExecutableNetCache := d.resolveExecutableNetworkPoliciesFromTargets(wl, targetsByResource)
 	oldNetworkWatchCache := d.snapshotNetworkWatchCache()
+	oldExecutableNetCache := d.snapshotExecutableNetworkPolicyCache()
+
 	if d.loader != nil {
 		for key := range oldNetworkWatchCache {
 			if _, ok := newNetworkWatchCache[key]; ok {
@@ -438,18 +874,36 @@ func (d *Daemon) applyWatchlist(wl watchlist.Watchlist) error {
 				return fmt.Errorf("adding network watch %s: %w", watchlist.FormatNetworkResource(key.ip, key.port), err)
 			}
 		}
+		for key, decision := range oldExecutableNetCache {
+			if newDecision, ok := newExecutableNetCache[key]; ok && newDecision == decision {
+				continue
+			}
+			if err := d.loader.DeleteExecutableNetworkPolicy(key.dev, key.inode, key.family, key.ip, key.port); err != nil && !isMissingBPFMapKeyError(err) {
+				return fmt.Errorf("removing executable network policy %s: %w", watchlist.FormatNetworkResource(key.ip, key.port), err)
+			}
+		}
+		for key, decision := range newExecutableNetCache {
+			if oldDecision, ok := oldExecutableNetCache[key]; ok && oldDecision == decision {
+				continue
+			}
+			if err := d.loader.SetExecutableNetworkPolicy(key.dev, key.inode, key.family, key.ip, key.port, decision); err != nil {
+				return fmt.Errorf("adding executable network policy %s: %w", watchlist.FormatNetworkResource(key.ip, key.port), err)
+			}
+		}
 	}
 
-	d.inodeMu.Lock()
-	d.inodeCache = newCache
-	d.inodeMu.Unlock()
 	d.networkWatchMu.Lock()
 	d.networkWatchCache = newNetworkWatchCache
-	d.networkWatchHosts = newNetworkWatchHosts
+	d.executableNetCache = newExecutableNetCache
+	d.resolvedNetworkPrimed = true
 	d.networkWatchMu.Unlock()
 
-	log.Printf("loaded %d sensitive paths from %s", len(entries), config.WatchlistPath(d.configDir))
-
+	if d.shouldResyncPromptedNetworkProcesses() {
+		if err := d.resyncPromptedNetworkProcesses(when); err != nil {
+			return err
+		}
+		d.clearPromptedNetworkResyncPending()
+	}
 	return nil
 }
 
@@ -480,8 +934,9 @@ func (d *Daemon) applyRule(r watchlist.Rule, e events.Event) {
 		if len(targets) == 0 {
 			return
 		}
-		if err := d.loader.AddTaintedProcess(e.PID); err != nil {
-			log.Printf("warning: marking tainted pid %d: %v", e.PID, err)
+		d.recordPromptedNetworkProcess(e.PID, daemonExecutableForEvent(e))
+		if r.Expires != nil {
+			d.recordEphemeralPromptedNetworkPolicy(e.PID, daemonExecutableForEvent(e), targets, decision, *r.Expires)
 		}
 		for _, target := range targets {
 			if err := d.loader.SetNetworkPolicy(e.PID, target.family, target.ip, target.port, decision); err != nil {
@@ -594,6 +1049,7 @@ func (d *Daemon) handleProcessExit(tgid, tid uint32, when time.Time) {
 			log.Printf("warning: deleting network policies for pid %d: %v", tgid, err)
 		}
 	}
+	d.deletePromptedNetworkProcess(tgid)
 	if !d.recordProcessExit(tgid, when) {
 		return
 	}
@@ -716,11 +1172,23 @@ func (d *Daemon) syncTaintedProcessNetworkPolicy(pid uint32) {
 }
 
 func (d *Daemon) syncExecutableNetworkPolicies(pid uint32, executable string, when time.Time) {
+	d.syncExecutableNetworkPoliciesMode(pid, executable, when, true)
+}
+
+func (d *Daemon) syncExecutableNetworkPoliciesResolved(pid uint32, executable string, when time.Time) {
+	d.syncExecutableNetworkPoliciesMode(pid, executable, when, false)
+}
+
+func (d *Daemon) syncExecutableNetworkPoliciesMode(pid uint32, executable string, when time.Time, fresh bool) {
 	if d.loader == nil || d.store == nil {
 		return
 	}
 
 	wl := d.store.Get()
+	resolveTargets := d.resolveNetworkPolicyTargets
+	if fresh {
+		resolveTargets = d.resolveNetworkPolicyTargetsFresh
+	}
 	// Check network entry rules that match this executable
 	for _, entry := range wl.Network {
 		for _, r := range entry.Rules {
@@ -734,7 +1202,7 @@ func (d *Daemon) syncExecutableNetworkPolicies(pid uint32, executable string, wh
 			if r.Decision == "deny" {
 				decision = bpf.DecisionDeny
 			}
-			for _, target := range d.resolveNetworkPolicyTargets(entry.Destination, when) {
+			for _, target := range resolveTargets(entry.Destination, when) {
 				if err := d.loader.SetNetworkPolicy(pid, target.family, target.ip, target.port, decision); err != nil {
 					log.Printf("warning: preloading stored network policy for pid %d: %v", pid, err)
 				}
@@ -754,7 +1222,7 @@ func (d *Daemon) syncExecutableNetworkPolicies(pid uint32, executable string, wh
 			if r.Decision == "deny" {
 				decision = bpf.DecisionDeny
 			}
-			for _, target := range d.resolveNetworkPolicyTargets(r.Resource, when) {
+			for _, target := range resolveTargets(r.Resource, when) {
 				if err := d.loader.SetNetworkPolicy(pid, target.family, target.ip, target.port, decision); err != nil {
 					log.Printf("warning: preloading stored network policy for pid %d: %v", pid, err)
 				}
@@ -830,16 +1298,53 @@ func (d *Daemon) prepareNetworkEvent(e *events.Event, when time.Time) bool {
 		e.Decision = "pending"
 	}
 
+	// Annotate hostname before decision logic so watchlist matching
+	// can compare hostnames (e.g. "github.com:443") rather than raw IPs.
+	d.annotateNetworkEventHostname(e, when)
+
 	tainted := d.markNetworkEventTaint(e)
+	resolved := d.resolveNetworkAccessDecision(e)
 	if tainted && strings.EqualFold(e.Decision, "pending") {
 		e.Decision = "denied"
 	}
 	if !tainted && strings.EqualFold(e.Decision, "pending") {
-		return false
+		e.Decision = resolved
+		if strings.EqualFold(e.Decision, "allowed") {
+			return false
+		}
+	}
+	if !tainted && !strings.EqualFold(e.Decision, "pending") {
+		switch {
+		case strings.EqualFold(resolved, "denied"):
+			e.Decision = "denied"
+		}
 	}
 
-	d.annotateNetworkEventHostname(e, when)
 	return true
+}
+
+// resolveNetworkAccessDecision checks the watchlist for a matching network
+// entry or rule and returns the appropriate decision. A watchlist entry with
+// no rules still means the destination is watched and events should be logged.
+func (d *Daemon) resolveNetworkAccessDecision(e *events.Event) string {
+	if d.store == nil {
+		return "allowed"
+	}
+
+	for _, resourceValue := range networkDecisionResources(*e) {
+		rule, ok := d.store.LookupRule(e.Executable, "network", resourceValue)
+		if ok {
+			return ruleDecisionName(rule.Decision)
+		}
+	}
+
+	for _, resourceValue := range networkDecisionResources(*e) {
+		if d.store.HasNetworkEntry(resourceValue) {
+			return "pending"
+		}
+	}
+
+	return "allowed"
 }
 
 func (d *Daemon) annotateDeniedEventReview(e *events.Event, when time.Time) {
@@ -983,12 +1488,17 @@ func (d *Daemon) readNetworkEvents(ctx context.Context) {
 		populateEventActor(&e)
 		e.Executable = procutil.ResolveExecutable(e.PID, e.Comm)
 		if !d.prepareNetworkEvent(&e, when) {
+			log.Printf("debug: network event dropped by prepareNetworkEvent pid=%d dst=%s", e.PID, networkEventLogDestination(e))
 			continue
 		}
+		log.Printf("debug: network event pid=%d exe=%s dst=%s decision=%s", e.PID, e.Executable, networkEventLogDestination(e), e.Decision)
 		d.annotateDeniedEventReview(&e, when)
 		recorded, ok := d.processor.RecordEvent(e)
 		if ok {
+			log.Printf("debug: network event recorded id=%s pid=%d dst=%s decision=%s", recorded.ID, recorded.PID, networkEventLogDestination(recorded), recorded.Decision)
 			d.server.Hub().BroadcastTyped("event", recorded)
+		} else {
+			log.Printf("debug: network event deduplicated pid=%d dst=%s decision=%s", e.PID, networkEventLogDestination(e), e.Decision)
 		}
 	}
 }
@@ -1019,15 +1529,20 @@ func (d *Daemon) readDNSLookupEvents(ctx context.Context) {
 			continue
 		}
 
-		if len(record.RawSample) < 284 {
+		if len(record.RawSample) < 302 {
 			continue
 		}
 
 		lookup := parseDNSLookupEvent(record.RawSample)
 		when := time.Now()
-		addrs := d.resolveObservedHostname(lookup.Host, when)
-		if len(addrs) == 0 {
-			continue
+		addrs := make([]netip.Addr, 0, 1)
+		if lookup.Address.IsValid() {
+			addrs = append(addrs, lookup.Address)
+		} else {
+			addrs = d.freshResolveHostname(lookup.Host, when)
+			if len(addrs) == 0 {
+				continue
+			}
 		}
 		d.observeHostnameLookup(lookup.PID, lookup.Host, addrs, when)
 	}
@@ -1288,31 +1803,49 @@ func parseNetworkEvent(data []byte) events.Event {
 }
 
 type dnsLookupEvent struct {
-	PID  uint32
-	TGID uint32
-	UID  uint32
-	Host string
-	Comm string
+	PID     uint32
+	TGID    uint32
+	UID     uint32
+	Host    string
+	Comm    string
+	Address netip.Addr
 }
 
 func parseDNSLookupEvent(data []byte) dnsLookupEvent {
 	r := bytes.NewReader(data)
 	var pid, tgid, uid uint32
+	var family uint16
+	addrBytes := make([]byte, 16)
 	hostBytes := make([]byte, 256)
 	commBytes := make([]byte, 16)
 
 	binary.Read(r, nativeEndian, &pid)
 	binary.Read(r, nativeEndian, &tgid)
 	binary.Read(r, nativeEndian, &uid)
+	binary.Read(r, nativeEndian, &family)
+	r.Read(addrBytes)
 	r.Read(hostBytes)
 	r.Read(commBytes)
 
+	addr := netip.Addr{}
+	switch family {
+	case 2:
+		if parsed, ok := netip.AddrFromSlice(addrBytes[:4]); ok {
+			addr = parsed.Unmap()
+		}
+	case 10:
+		if parsed, ok := netip.AddrFromSlice(addrBytes[:16]); ok {
+			addr = parsed.Unmap()
+		}
+	}
+
 	return dnsLookupEvent{
-		PID:  pid,
-		TGID: tgid,
-		UID:  uid,
-		Host: nullTermString(hostBytes),
-		Comm: nullTermString(commBytes),
+		PID:     pid,
+		TGID:    tgid,
+		UID:     uid,
+		Host:    nullTermString(hostBytes),
+		Comm:    nullTermString(commBytes),
+		Address: addr,
 	}
 }
 
@@ -1414,6 +1947,87 @@ type resolvedNetworkTarget struct {
 func (d *Daemon) observeHostnameLookup(pid uint32, host string, addrs []netip.Addr, when time.Time) {
 	d.ensureHostnameLookupCache().StoreLookup(pid, host, addrs, when)
 	d.extendNetworkWatchForLookup(host, addrs)
+	d.syncObservedExecutablePolicies(host, addrs)
+	if pid != 0 {
+		d.syncDNSLookupPolicies(pid, host, addrs, when)
+	}
+}
+
+// syncDNSLookupPolicies sets per-PID network policies for a process that just
+// resolved a watched hostname. This closes the race where the exec event
+// hasn't been processed yet but the process is about to connect.
+func (d *Daemon) syncDNSLookupPolicies(pid uint32, host string, addrs []netip.Addr, when time.Time) {
+	if d.loader == nil || d.store == nil {
+		return
+	}
+
+	host = normalizeObservedHostname(host)
+	if host == "" {
+		return
+	}
+
+	exe := procutil.ResolveExecutable(pid, "")
+	wl := d.store.Get()
+
+	for _, entry := range wl.Network {
+		entryHost, entryPort, ok := watchlist.ParseNetworkResource(entry.Destination)
+		if !ok {
+			continue
+		}
+		if normalizeObservedHostname(entryHost) != host {
+			continue
+		}
+		for _, r := range entry.Rules {
+			if !r.IsEnabled() || r.IsExpired() {
+				continue
+			}
+			if !watchlist.MatchesExecutable(r.Executable, exe) {
+				continue
+			}
+			decision := bpf.DecisionAllow
+			if r.Decision == "deny" {
+				decision = bpf.DecisionDeny
+			}
+			for _, addr := range addrs {
+				family, ok := networkFamily(addr.String())
+				if !ok {
+					continue
+				}
+				if err := d.loader.SetNetworkPolicy(pid, family, addr.String(), entryPort, decision); err != nil {
+					log.Printf("warning: setting DNS-triggered network policy for pid %d: %v", pid, err)
+				}
+			}
+		}
+	}
+
+	for _, entry := range wl.Executables {
+		executable, ok := exactExecutablePath(entry.Path)
+		if !ok || executable != exe {
+			continue
+		}
+		for _, r := range entry.Rules {
+			if !r.IsEnabled() || r.IsExpired() || r.Type != "network" {
+				continue
+			}
+			entryHost, entryPort, ok := watchlist.ParseNetworkResource(r.Resource)
+			if !ok || normalizeObservedHostname(entryHost) != host {
+				continue
+			}
+			decision := bpf.DecisionAllow
+			if r.Decision == "deny" {
+				decision = bpf.DecisionDeny
+			}
+			for _, addr := range addrs {
+				family, ok := networkFamily(addr.String())
+				if !ok {
+					continue
+				}
+				if err := d.loader.SetNetworkPolicy(pid, family, addr.String(), entryPort, decision); err != nil {
+					log.Printf("warning: setting DNS-triggered executable network policy for pid %d: %v", pid, err)
+				}
+			}
+		}
+	}
 }
 
 func (d *Daemon) resolveObservedHostname(host string, when time.Time) []netip.Addr {
@@ -1439,15 +2053,111 @@ func (d *Daemon) resolveObservedHostname(host string, when time.Time) []netip.Ad
 	return cache.LookupHost(host, when)
 }
 
+// freshResolveHostname always performs a live DNS lookup, bypassing the cache.
+// This is used when processing DNS lookup events so that newly resolved IPs
+// (from CDN round-robin, etc.) are captured and added to the BPF watch map.
+func (d *Daemon) freshResolveHostname(host string, when time.Time) []netip.Addr {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil
+	}
+	if parsed, err := netip.ParseAddr(host); err == nil && parsed.IsValid() {
+		return []netip.Addr{parsed.Unmap()}
+	}
+	if d.dnsResolver == nil {
+		return nil
+	}
+	addrs, err := d.dnsResolver.LookupNetIP(context.Background(), "ip", host)
+	if err != nil || len(addrs) == 0 {
+		return nil
+	}
+	cache := d.ensureHostnameLookupCache()
+	cache.StoreLookup(0, host, addrs, when)
+	return cache.LookupHost(host, when)
+}
+
 func (d *Daemon) annotateNetworkEventHostname(e *events.Event, when time.Time) {
 	if e == nil || e.DestinationIP == "" {
 		return
 	}
 	host, ok := d.ensureHostnameLookupCache().MatchProcessIP(e.PID, e.DestinationIP, when)
+	if !ok && d.store != nil {
+		if matched := d.matchWatchlistHostnameByIP(e.DestinationIP, e.DestinationPort, when); matched != "" {
+			host = matched
+			ok = true
+			if addr, err := netip.ParseAddr(e.DestinationIP); err == nil && addr.IsValid() {
+				d.observeHostnameLookup(e.PID, host, []netip.Addr{addr.Unmap()}, when)
+			}
+		}
+	}
 	if !ok {
 		return
 	}
 	e.DestinationHost = host
+}
+
+// matchWatchlistHostnameByIP resolves each watched network hostname and checks
+// whether any of its addresses match the given IP. If forward resolution fails
+// (e.g. because the process used a different DNS resolver), it falls back to
+// reverse DNS and checks whether any PTR record is a subdomain of a watched host.
+func (d *Daemon) matchWatchlistHostnameByIP(ip string, port uint16, when time.Time) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ""
+	}
+	addr = addr.Unmap()
+
+	wl := d.store.Get()
+
+	// Collect hostname-based watchlist entries for this port.
+	type watchedHost struct {
+		host string
+	}
+	var hosts []watchedHost
+	for _, entry := range wl.Network {
+		host, entryPort, ok := watchlist.ParseNetworkResource(entry.Destination)
+		if !ok || entryPort != port {
+			continue
+		}
+		if net.ParseIP(host) != nil {
+			continue
+		}
+		hosts = append(hosts, watchedHost{host})
+	}
+	if len(hosts) == 0 {
+		return ""
+	}
+
+	// Try forward resolution first.
+	for _, wh := range hosts {
+		addrs := d.freshResolveHostname(wh.host, when)
+		for _, a := range addrs {
+			if a == addr {
+				return wh.host
+			}
+		}
+	}
+
+	// Fall back to reverse DNS: check if any PTR name matches or is a
+	// subdomain of a watched hostname (e.g. "lb-1-2-3-4.github.com" matches "github.com").
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	names, err := net.DefaultResolver.LookupAddr(ctx, ip)
+	if err != nil || len(names) == 0 {
+		return ""
+	}
+	for _, name := range names {
+		name = strings.TrimSuffix(strings.ToLower(name), ".")
+		for _, wh := range hosts {
+			if name == wh.host || strings.HasSuffix(name, "."+wh.host) {
+				// Cache the mapping so future events for this IP are fast.
+				d.ensureHostnameLookupCache().StoreLookup(0, wh.host, []netip.Addr{addr}, when)
+				return wh.host
+			}
+		}
+	}
+
+	return ""
 }
 
 func (d *Daemon) ensureHostnameLookupCache() *hostnameLookupCache {
@@ -1473,6 +2183,14 @@ func (d *Daemon) networkTargetsForPolicy(resource string, e events.Event, when t
 }
 
 func (d *Daemon) resolveNetworkPolicyTargets(resource string, when time.Time) []resolvedNetworkTarget {
+	return d.resolveNetworkPolicyTargetsMode(resource, when, false)
+}
+
+func (d *Daemon) resolveNetworkPolicyTargetsFresh(resource string, when time.Time) []resolvedNetworkTarget {
+	return d.resolveNetworkPolicyTargetsMode(resource, when, true)
+}
+
+func (d *Daemon) resolveNetworkPolicyTargetsMode(resource string, when time.Time, fresh bool) []resolvedNetworkTarget {
 	host, port, ok := watchlist.ParseNetworkResource(resource)
 	if !ok {
 		return nil
@@ -1486,7 +2204,12 @@ func (d *Daemon) resolveNetworkPolicyTargets(resource string, when time.Time) []
 		}}
 	}
 
-	addrs := d.resolveObservedHostname(host, when)
+	var addrs []netip.Addr
+	if fresh {
+		addrs = d.freshResolveHostname(host, when)
+	} else {
+		addrs = d.resolveObservedHostname(host, when)
+	}
 
 	targets := make([]resolvedNetworkTarget, 0, len(addrs))
 	for _, addr := range addrs {
@@ -1545,7 +2268,43 @@ func daemonResourceInfoForEvent(e events.Event) (resourceType, resourceValue str
 	return "file", e.FilePath
 }
 
-func (d *Daemon) resolveNetworkWatchEntries(resources []string, when time.Time) map[networkWatchCacheKey]struct{} {
+func networkDecisionResources(e events.Event) []string {
+	seen := make(map[string]struct{}, 2)
+	var resources []string
+	add := func(host string, port uint16) {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			return
+		}
+		resource := watchlist.FormatNetworkResource(host, port)
+		if _, ok := seen[resource]; ok {
+			return
+		}
+		seen[resource] = struct{}{}
+		resources = append(resources, resource)
+	}
+
+	add(e.DestinationIP, e.DestinationPort)
+	add(e.DestinationHost, e.DestinationPort)
+	return resources
+}
+
+func networkEventLogDestination(e events.Event) string {
+	host := strings.TrimSpace(e.DestinationHost)
+	if host == "" {
+		return watchlist.FormatNetworkResource(e.DestinationIP, e.DestinationPort)
+	}
+
+	resource := watchlist.FormatNetworkResource(host, e.DestinationPort)
+	ip := strings.TrimSpace(e.DestinationIP)
+	if ip == "" || strings.EqualFold(host, ip) {
+		return resource
+	}
+
+	return fmt.Sprintf("%s (%s)", resource, ip)
+}
+
+func (d *Daemon) resolveNetworkWatchEntries(resources []string, when time.Time, fresh bool) map[networkWatchCacheKey]struct{} {
 	entries := make(map[networkWatchCacheKey]struct{})
 	for _, resource := range resources {
 		normalized, ok := watchlist.NormalizeNetworkResource(resource)
@@ -1553,7 +2312,7 @@ func (d *Daemon) resolveNetworkWatchEntries(resources []string, when time.Time) 
 			log.Printf("warning: ignoring invalid network watchlist entry %q", resource)
 			continue
 		}
-		targets := d.resolveNetworkPolicyTargets(normalized, when)
+		targets := d.resolveNetworkPolicyTargetsMode(normalized, when, fresh)
 		if len(targets) == 0 {
 			log.Printf("warning: ignoring unresolved network watchlist entry %q", resource)
 			continue
@@ -1580,6 +2339,197 @@ func (d *Daemon) snapshotNetworkWatchCache() map[networkWatchCacheKey]struct{} {
 	return out
 }
 
+func (d *Daemon) snapshotHostnameWatchCache() map[hostnameTemplateCacheKey]struct{} {
+	d.networkWatchMu.RLock()
+	defer d.networkWatchMu.RUnlock()
+
+	out := make(map[hostnameTemplateCacheKey]struct{}, len(d.hostnameWatchCache))
+	for key := range d.hostnameWatchCache {
+		out[key] = struct{}{}
+	}
+	return out
+}
+
+func (d *Daemon) snapshotHostnamePolicyCache() map[hostnamePolicyTemplateCacheKey]uint8 {
+	d.networkWatchMu.RLock()
+	defer d.networkWatchMu.RUnlock()
+
+	out := make(map[hostnamePolicyTemplateCacheKey]uint8, len(d.hostnamePolicyCache))
+	for key, value := range d.hostnamePolicyCache {
+		out[key] = value
+	}
+	return out
+}
+
+func (d *Daemon) snapshotExecutableNetworkPolicyCache() map[executableNetworkPolicyCacheKey]uint8 {
+	d.networkWatchMu.RLock()
+	defer d.networkWatchMu.RUnlock()
+
+	out := make(map[executableNetworkPolicyCacheKey]uint8, len(d.executableNetCache))
+	for key, value := range d.executableNetCache {
+		out[key] = value
+	}
+	return out
+}
+
+func (d *Daemon) isResolvedNetworkPrimed() bool {
+	d.networkWatchMu.RLock()
+	defer d.networkWatchMu.RUnlock()
+	return d.resolvedNetworkPrimed
+}
+
+func copyResolvedNetworkTargets(targets []resolvedNetworkTarget) []resolvedNetworkTarget {
+	if len(targets) == 0 {
+		return nil
+	}
+	out := make([]resolvedNetworkTarget, len(targets))
+	copy(out, targets)
+	return out
+}
+
+func (d *Daemon) recordPromptedNetworkProcess(pid uint32, executable string) {
+	if pid == 0 {
+		return
+	}
+	d.promptedNetworkMu.Lock()
+	defer d.promptedNetworkMu.Unlock()
+	if d.promptedNetworkProcesses == nil {
+		d.promptedNetworkProcesses = make(map[uint32]promptedNetworkProcessState)
+	}
+	state := d.promptedNetworkProcesses[pid]
+	if executable != "" {
+		state.executable = executable
+	}
+	d.promptedNetworkProcesses[pid] = state
+}
+
+func (d *Daemon) recordEphemeralPromptedNetworkPolicy(pid uint32, executable string, targets []resolvedNetworkTarget, decision uint8, expires time.Time) {
+	if pid == 0 || expires.IsZero() || len(targets) == 0 {
+		return
+	}
+	d.promptedNetworkMu.Lock()
+	defer d.promptedNetworkMu.Unlock()
+	if d.promptedNetworkProcesses == nil {
+		d.promptedNetworkProcesses = make(map[uint32]promptedNetworkProcessState)
+	}
+	state := d.promptedNetworkProcesses[pid]
+	if executable != "" {
+		state.executable = executable
+	}
+	state.ephemeralPolicies = append(state.ephemeralPolicies, ephemeralPromptedNetworkPolicy{
+		decision: decision,
+		expires:  expires,
+		targets:  copyResolvedNetworkTargets(targets),
+	})
+	d.promptedNetworkProcesses[pid] = state
+}
+
+func (d *Daemon) deletePromptedNetworkProcess(pid uint32) {
+	if pid == 0 {
+		return
+	}
+	d.promptedNetworkMu.Lock()
+	defer d.promptedNetworkMu.Unlock()
+	delete(d.promptedNetworkProcesses, pid)
+}
+
+func (d *Daemon) snapshotPromptedNetworkProcesses() map[uint32]promptedNetworkProcessState {
+	d.promptedNetworkMu.RLock()
+	defer d.promptedNetworkMu.RUnlock()
+
+	out := make(map[uint32]promptedNetworkProcessState, len(d.promptedNetworkProcesses))
+	for pid, state := range d.promptedNetworkProcesses {
+		copied := promptedNetworkProcessState{executable: state.executable}
+		if len(state.ephemeralPolicies) > 0 {
+			copied.ephemeralPolicies = make([]ephemeralPromptedNetworkPolicy, len(state.ephemeralPolicies))
+			for i, policy := range state.ephemeralPolicies {
+				copied.ephemeralPolicies[i] = ephemeralPromptedNetworkPolicy{
+					decision: policy.decision,
+					expires:  policy.expires,
+					targets:  copyResolvedNetworkTargets(policy.targets),
+				}
+			}
+		}
+		out[pid] = copied
+	}
+	return out
+}
+
+func (d *Daemon) markPromptedNetworkResyncIfWatchlistChanged(sig string) {
+	d.promptedNetworkMu.Lock()
+	defer d.promptedNetworkMu.Unlock()
+	if d.networkWatchlistSig != "" && d.networkWatchlistSig != sig {
+		d.networkResyncPending = true
+	}
+	d.networkWatchlistSig = sig
+}
+
+func (d *Daemon) shouldResyncPromptedNetworkProcesses() bool {
+	d.promptedNetworkMu.RLock()
+	defer d.promptedNetworkMu.RUnlock()
+	return d.networkResyncPending && len(d.promptedNetworkProcesses) > 0
+}
+
+func (d *Daemon) clearPromptedNetworkResyncPending() {
+	d.promptedNetworkMu.Lock()
+	defer d.promptedNetworkMu.Unlock()
+	d.networkResyncPending = false
+}
+
+func (d *Daemon) resyncPromptedNetworkProcesses(when time.Time) error {
+	if d.loader == nil {
+		return nil
+	}
+
+	for pid, state := range d.snapshotPromptedNetworkProcesses() {
+		if !processExists(pid) {
+			d.deletePromptedNetworkProcess(pid)
+			continue
+		}
+		if err := d.loader.DeleteNetworkPoliciesForPID(pid); err != nil {
+			return fmt.Errorf("clearing prompted network policies for pid %d: %w", pid, err)
+		}
+		if state.executable != "" {
+			d.syncExecutableNetworkPoliciesResolved(pid, state.executable, when)
+		}
+		d.syncTaintedProcessNetworkPolicy(pid)
+
+		keptPolicies := d.reapplyEphemeralPromptedNetworkPolicies(pid, state.ephemeralPolicies, when)
+		d.promptedNetworkMu.Lock()
+		updated := d.promptedNetworkProcesses[pid]
+		updated.executable = state.executable
+		updated.ephemeralPolicies = keptPolicies
+		d.promptedNetworkProcesses[pid] = updated
+		d.promptedNetworkMu.Unlock()
+	}
+
+	return nil
+}
+
+func (d *Daemon) reapplyEphemeralPromptedNetworkPolicies(pid uint32, policies []ephemeralPromptedNetworkPolicy, when time.Time) []ephemeralPromptedNetworkPolicy {
+	if d.loader == nil || len(policies) == 0 {
+		return nil
+	}
+
+	kept := make([]ephemeralPromptedNetworkPolicy, 0, len(policies))
+	for _, policy := range policies {
+		if policy.expires.Before(when) {
+			continue
+		}
+		for _, target := range policy.targets {
+			if err := d.loader.SetNetworkPolicy(pid, target.family, target.ip, target.port, policy.decision); err != nil {
+				log.Printf("warning: reapplying prompted network policy for pid %d: %v", pid, err)
+			}
+		}
+		kept = append(kept, ephemeralPromptedNetworkPolicy{
+			decision: policy.decision,
+			expires:  policy.expires,
+			targets:  copyResolvedNetworkTargets(policy.targets),
+		})
+	}
+	return kept
+}
+
 func buildNetworkWatchHosts(resources []string) map[string]map[uint16]struct{} {
 	hosts := make(map[string]map[uint16]struct{})
 	for _, resource := range resources {
@@ -1604,6 +2554,379 @@ func buildNetworkWatchHosts(resources []string) map[string]map[uint16]struct{} {
 		hosts[host][port] = struct{}{}
 	}
 	return hosts
+}
+
+func resolveHostnameWatchEntries(resources []string) map[hostnameTemplateCacheKey]struct{} {
+	entries := make(map[hostnameTemplateCacheKey]struct{})
+	for _, resource := range resources {
+		host, port, ok := exactHostnameResource(resource)
+		if !ok {
+			continue
+		}
+		entries[hostnameTemplateCacheKey{host: host, port: port}] = struct{}{}
+	}
+	return entries
+}
+
+func exactHostnameResource(resource string) (string, uint16, bool) {
+	normalized, ok := watchlist.NormalizeNetworkResource(resource)
+	if !ok {
+		return "", 0, false
+	}
+	host, port, ok := watchlist.ParseNetworkResource(normalized)
+	if !ok {
+		return "", 0, false
+	}
+	if net.ParseIP(host) != nil {
+		return "", 0, false
+	}
+	host = normalizeObservedHostname(host)
+	if host == "" {
+		return "", 0, false
+	}
+	return host, port, true
+}
+
+func ruleDecisionValue(decision string) (uint8, bool) {
+	switch decision {
+	case "allow":
+		return bpf.DecisionAllow, true
+	case "deny":
+		return bpf.DecisionDeny, true
+	default:
+		return 0, false
+	}
+}
+
+func exactExecutablePath(pattern string) (string, bool) {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" || pattern == "*" {
+		return "", false
+	}
+	if strings.HasPrefix(pattern, "~") {
+		pattern = userctx.RealHomeDir() + pattern[1:]
+	}
+	if strings.ContainsAny(pattern, "*?[") {
+		return "", false
+	}
+	return pattern, true
+}
+
+func executableIdentity(path string) (uint32, uint64, bool) {
+	manager := watchlist.NewManager(userctx.RealHomeDir())
+	entries, err := manager.ResolveGlobs([]string{path})
+	if err == nil && len(entries) > 0 {
+		return entries[0].Dev, entries[0].Inode, true
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, false
+	}
+	return uint32(stat.Dev), stat.Ino, true
+}
+
+func (d *Daemon) resolveHostnamePolicyTemplates(wl watchlist.Watchlist) map[hostnamePolicyTemplateCacheKey]uint8 {
+	if d.store == nil {
+		return nil
+	}
+
+	candidates := make(map[string]map[string]struct{})
+	wildcards := make(map[string]struct{})
+	addCandidate := func(resource, executable string) {
+		if _, ok := candidates[resource]; !ok {
+			candidates[resource] = make(map[string]struct{})
+		}
+		candidates[resource][executable] = struct{}{}
+	}
+
+	for _, entry := range wl.Network {
+		host, port, ok := exactHostnameResource(entry.Destination)
+		if !ok {
+			continue
+		}
+		resource := watchlist.FormatNetworkResource(host, port)
+		for _, rule := range entry.Rules {
+			if !rule.IsEnabled() || rule.IsExpired() {
+				continue
+			}
+			if rule.Executable == "*" {
+				wildcards[resource] = struct{}{}
+				continue
+			}
+			executable, ok := exactExecutablePath(rule.Executable)
+			if ok {
+				addCandidate(resource, executable)
+			}
+		}
+	}
+
+	for _, entry := range wl.Executables {
+		for _, rule := range entry.Rules {
+			if !rule.IsEnabled() || rule.IsExpired() || rule.Type != "network" {
+				continue
+			}
+			host, port, ok := exactHostnameResource(rule.Resource)
+			if !ok {
+				continue
+			}
+			resource := watchlist.FormatNetworkResource(host, port)
+			if entry.Path == "*" {
+				wildcards[resource] = struct{}{}
+				continue
+			}
+			executable, ok := exactExecutablePath(entry.Path)
+			if ok {
+				addCandidate(resource, executable)
+			}
+		}
+	}
+
+	templates := make(map[hostnamePolicyTemplateCacheKey]uint8)
+	for resource, executables := range candidates {
+		host, port, ok := watchlist.ParseNetworkResource(resource)
+		if !ok {
+			continue
+		}
+		for executable := range executables {
+			rule, found := d.store.LookupRule(executable, "network", resource)
+			if !found {
+				continue
+			}
+			decision, ok := ruleDecisionValue(rule.Decision)
+			if !ok {
+				continue
+			}
+			dev, inode, ok := executableIdentity(executable)
+			if !ok {
+				continue
+			}
+			templates[hostnamePolicyTemplateCacheKey{
+				host:  host,
+				port:  port,
+				dev:   dev,
+				inode: inode,
+			}] = decision
+		}
+	}
+
+	for resource := range wildcards {
+		host, port, ok := watchlist.ParseNetworkResource(resource)
+		if !ok {
+			continue
+		}
+		rule, found := d.store.LookupRule("/__narc_wildcard__", "network", resource)
+		if !found {
+			continue
+		}
+		decision, ok := ruleDecisionValue(rule.Decision)
+		if !ok {
+			continue
+		}
+		templates[hostnamePolicyTemplateCacheKey{
+			host: host,
+			port: port,
+		}] = decision
+	}
+
+	return templates
+}
+
+func (d *Daemon) resolveExecutableNetworkPolicies(wl watchlist.Watchlist, when time.Time) map[executableNetworkPolicyCacheKey]uint8 {
+	if d.store == nil {
+		return nil
+	}
+
+	policies := make(map[executableNetworkPolicyCacheKey]uint8)
+	addPolicies := func(resource string, executable string, wildcard bool) {
+		resource, ok := watchlist.NormalizeNetworkResource(resource)
+		if !ok {
+			return
+		}
+
+		lookupExecutable := executable
+		var (
+			dev   uint32
+			inode uint64
+		)
+		if wildcard {
+			lookupExecutable = "/__narc_wildcard__"
+		} else {
+			var ok bool
+			lookupExecutable, ok = exactExecutablePath(executable)
+			if !ok {
+				return
+			}
+			dev, inode, ok = executableIdentity(lookupExecutable)
+			if !ok {
+				return
+			}
+		}
+
+		rule, found := d.store.LookupRule(lookupExecutable, "network", resource)
+		if !found {
+			return
+		}
+		decision, ok := ruleDecisionValue(rule.Decision)
+		if !ok {
+			return
+		}
+
+		for _, target := range d.resolveNetworkPolicyTargetsFresh(resource, when) {
+			policies[executableNetworkPolicyCacheKey{
+				dev:    dev,
+				inode:  inode,
+				family: target.family,
+				ip:     target.ip,
+				port:   target.port,
+			}] = decision
+		}
+	}
+
+	for _, entry := range wl.Network {
+		for _, rule := range entry.Rules {
+			if !rule.IsEnabled() || rule.IsExpired() {
+				continue
+			}
+			if rule.Executable == "*" {
+				addPolicies(entry.Destination, rule.Executable, true)
+				continue
+			}
+			if _, ok := exactExecutablePath(rule.Executable); ok {
+				addPolicies(entry.Destination, rule.Executable, false)
+			}
+		}
+	}
+
+	for _, entry := range wl.Executables {
+		for _, rule := range entry.Rules {
+			if !rule.IsEnabled() || rule.IsExpired() || rule.Type != "network" {
+				continue
+			}
+			if entry.Path == "*" {
+				addPolicies(rule.Resource, entry.Path, true)
+				continue
+			}
+			if _, ok := exactExecutablePath(entry.Path); ok {
+				addPolicies(rule.Resource, entry.Path, false)
+			}
+		}
+	}
+
+	return policies
+}
+
+func (d *Daemon) syncObservedExecutablePolicies(host string, addrs []netip.Addr) {
+	if d.loader == nil || d.store == nil {
+		return
+	}
+
+	host = normalizeObservedHostname(host)
+	addrs = normalizeLookupAddrs(addrs)
+	if host == "" || len(addrs) == 0 {
+		return
+	}
+
+	wl := d.store.Get()
+	applyPolicies := func(resource string, executable string, wildcard bool) {
+		entryHost, entryPort, ok := watchlist.ParseNetworkResource(resource)
+		if !ok || normalizeObservedHostname(entryHost) != host {
+			return
+		}
+
+		lookupExecutable := executable
+		var (
+			dev   uint32
+			inode uint64
+		)
+		if wildcard {
+			lookupExecutable = "/__narc_wildcard__"
+		} else {
+			var ok bool
+			lookupExecutable, ok = exactExecutablePath(executable)
+			if !ok {
+				return
+			}
+			dev, inode, ok = executableIdentity(lookupExecutable)
+			if !ok {
+				return
+			}
+		}
+
+		rule, found := d.store.LookupRule(lookupExecutable, "network", watchlist.FormatNetworkResource(host, entryPort))
+		if !found {
+			return
+		}
+		decision, ok := ruleDecisionValue(rule.Decision)
+		if !ok {
+			return
+		}
+
+		var added []executableNetworkPolicyCacheKey
+		for _, addr := range addrs {
+			family, ok := networkFamily(addr.String())
+			if !ok {
+				continue
+			}
+			key := executableNetworkPolicyCacheKey{
+				dev:    dev,
+				inode:  inode,
+				family: family,
+				ip:     addr.String(),
+				port:   entryPort,
+			}
+			if err := d.loader.SetExecutableNetworkPolicy(key.dev, key.inode, key.family, key.ip, key.port, decision); err != nil {
+				log.Printf("warning: setting observed executable network policy for %s: %v", watchlist.FormatNetworkResource(host, entryPort), err)
+				continue
+			}
+			added = append(added, key)
+		}
+		if len(added) == 0 {
+			return
+		}
+		d.networkWatchMu.Lock()
+		if d.executableNetCache == nil {
+			d.executableNetCache = make(map[executableNetworkPolicyCacheKey]uint8)
+		}
+		for _, key := range added {
+			d.executableNetCache[key] = decision
+		}
+		d.networkWatchMu.Unlock()
+	}
+
+	for _, entry := range wl.Network {
+		for _, rule := range entry.Rules {
+			if !rule.IsEnabled() || rule.IsExpired() {
+				continue
+			}
+			if rule.Executable == "*" {
+				applyPolicies(entry.Destination, rule.Executable, true)
+				continue
+			}
+			if _, ok := exactExecutablePath(rule.Executable); ok {
+				applyPolicies(entry.Destination, rule.Executable, false)
+			}
+		}
+	}
+
+	for _, entry := range wl.Executables {
+		for _, rule := range entry.Rules {
+			if !rule.IsEnabled() || rule.IsExpired() || rule.Type != "network" {
+				continue
+			}
+			if entry.Path == "*" {
+				applyPolicies(rule.Resource, entry.Path, true)
+				continue
+			}
+			if _, ok := exactExecutablePath(entry.Path); ok {
+				applyPolicies(rule.Resource, entry.Path, false)
+			}
+		}
+	}
 }
 
 func (d *Daemon) extendNetworkWatchForLookup(host string, addrs []netip.Addr) {
