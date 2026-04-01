@@ -50,6 +50,25 @@ func init() {
 type Options struct {
 	ConfigDir string
 	NoBPF     bool
+	Verbosity Verbosity
+}
+
+type Verbosity int
+
+const (
+	VerbosityInfo Verbosity = iota
+	VerbosityDebug
+)
+
+func ParseVerbosity(value string) (Verbosity, error) {
+	switch strings.ToUpper(strings.TrimSpace(value)) {
+	case "", "INFO":
+		return VerbosityInfo, nil
+	case "DEBUG":
+		return VerbosityDebug, nil
+	default:
+		return VerbosityInfo, fmt.Errorf("invalid verbosity %q (expected INFO or DEBUG)", value)
+	}
 }
 
 type inodeCacheKey struct {
@@ -92,6 +111,7 @@ type Daemon struct {
 	config                         config.Config
 	configDir                      string
 	token                          string
+	verbosity                      Verbosity
 	store                          *watchlist.Store
 	silenceStore                   *review.Store
 	processor                      *events.Processor
@@ -182,6 +202,129 @@ var defaultProviderDomains = map[string][]string{
 	},
 }
 
+func (d *Daemon) debugf(format string, args ...any) {
+	if d == nil || d.verbosity != VerbosityDebug {
+		return
+	}
+	log.Printf("debug: "+format, args...)
+}
+
+func (d *Daemon) infof(format string, args ...any) {
+	log.Printf("info: "+format, args...)
+}
+
+func liveEventTime(e events.Event) string {
+	timestamp := e.Timestamp
+	if timestamp.IsZero() {
+		timestamp = time.Now()
+	}
+	return timestamp.Format("15:04:05")
+}
+
+func liveEventDecision(e events.Event) string {
+	decision := strings.TrimSpace(e.Decision)
+	if decision == "" {
+		decision = "pending"
+	}
+	return strings.ToUpper(decision)
+}
+
+func liveEventExecutable(e events.Event) string {
+	if value := strings.TrimSpace(e.Executable); value != "" {
+		return value
+	}
+	if value := strings.TrimSpace(e.Comm); value != "" {
+		return value
+	}
+	return "unknown"
+}
+
+func liveEventResource(e events.Event) string {
+	if value := strings.TrimSpace(e.FilePath); value != "" {
+		return value
+	}
+
+	host := strings.TrimSpace(e.DestinationHost)
+	if host == "" {
+		host = strings.TrimSpace(e.DestinationIP)
+	}
+	if host == "" {
+		return ""
+	}
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
+	}
+	return fmt.Sprintf("%s:%d", host, e.DestinationPort)
+}
+
+func liveEventDisplayExecutable(e events.Event) string {
+	executable := liveEventExecutable(e)
+	if e.PID == 0 {
+		return executable
+	}
+	return fmt.Sprintf("%s (PID: %d)", executable, e.PID)
+}
+
+func liveEventDisplayResource(e events.Event) string {
+	if value := strings.TrimSpace(e.FilePath); value != "" {
+		return value
+	}
+
+	host := strings.TrimSpace(e.DestinationHost)
+	ip := strings.TrimSpace(e.DestinationIP)
+	port := e.DestinationPort
+
+	hostDisplay := host
+	if strings.Contains(hostDisplay, ":") && !strings.HasPrefix(hostDisplay, "[") {
+		hostDisplay = "[" + hostDisplay + "]"
+	}
+
+	ipDisplay := ip
+	if strings.Contains(ipDisplay, ":") && !strings.HasPrefix(ipDisplay, "[") {
+		ipDisplay = "[" + ipDisplay + "]"
+	}
+
+	hostNormalized := strings.Trim(host, "[]")
+	ipNormalized := strings.Trim(ip, "[]")
+	if host != "" && ip != "" && hostNormalized != ipNormalized {
+		return fmt.Sprintf("%s:%d (IP: %s:%d)", hostDisplay, port, ipDisplay, port)
+	}
+	if hostDisplay == "" && ipDisplay == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d", firstNonEmpty(hostDisplay, ipDisplay), port)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func liveEventTaint(e events.Event) string {
+	if !e.Tainted {
+		return "clean"
+	}
+	if len(e.ProviderTags) > 0 {
+		return strings.Join(e.ProviderTags, ", ")
+	}
+	if value := strings.TrimSpace(e.TaintReason); value != "" {
+		return value
+	}
+	return "tainted"
+}
+
+func formatLiveEventLog(e events.Event) string {
+	return fmt.Sprintf("%s | %s | %s -> %s | %s", liveEventTime(e), liveEventDecision(e), liveEventDisplayExecutable(e), liveEventDisplayResource(e), liveEventTaint(e))
+}
+
+func (d *Daemon) logLiveEvent(e events.Event) {
+	d.infof("%s", formatLiveEventLog(e))
+}
+
 // New creates a new Daemon with the given options.
 func New(opts Options) (*Daemon, error) {
 	configDir := opts.ConfigDir
@@ -231,6 +374,7 @@ func New(opts Options) (*Daemon, error) {
 		config:                         cfg,
 		configDir:                      configDir,
 		token:                          token,
+		verbosity:                      opts.Verbosity,
 		store:                          store,
 		silenceStore:                   silenceStore,
 		taintStore:                     taintStore,
@@ -318,7 +462,7 @@ func Run(ctx context.Context, d *Daemon, noBPF bool) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	d.cancel = cancel
 
-	log.Printf("narc config dir: %s", d.configDir)
+	d.debugf("narc config dir: %s", d.configDir)
 
 	if !noBPF {
 		bpfLoadStart := time.Now()
@@ -326,7 +470,7 @@ func Run(ctx context.Context, d *Daemon, noBPF bool) error {
 		if err != nil {
 			return fmt.Errorf("loading BPF: %w", err)
 		}
-		log.Printf("bpf.Load completed in %s", time.Since(bpfLoadStart))
+		d.debugf("bpf.Load completed in %s", time.Since(bpfLoadStart))
 		d.loader = loader
 
 		d.syncAllTaintedProcesses()
@@ -351,7 +495,7 @@ func Run(ctx context.Context, d *Daemon, noBPF bool) error {
 	}
 	go d.refreshWatchlistLoop(runCtx)
 
-	log.Printf("narc daemon starting on %s", auth.BootstrapURL(d.config.Port, d.token))
+	d.infof("narc daemon starting on %s", auth.BootstrapURL(d.config.Port, d.token))
 	return d.server.Start(runCtx)
 }
 
@@ -390,15 +534,15 @@ func (d *Daemon) loadWatchlist() error {
 	if err := d.store.Reload(); err != nil {
 		return fmt.Errorf("reloading watchlist: %w", err)
 	}
-	log.Printf("store.Reload completed in %s", time.Since(reloadWatchlistStart))
+	d.debugf("store.Reload completed in %s", time.Since(reloadWatchlistStart))
 
 	loadWatchlistStart := time.Now()
 	wl := d.store.Get()
-	log.Printf("store.Get completed in %s", time.Since(loadWatchlistStart))
+	d.debugf("store.Get completed in %s", time.Since(loadWatchlistStart))
 
 	applyWatchlistStart := time.Now()
 	err := d.applyWatchlist(wl)
-	log.Printf("applyWatchlist completed in %s", time.Since(applyWatchlistStart))
+	d.debugf("applyWatchlist completed in %s", time.Since(applyWatchlistStart))
 	return err
 }
 
@@ -476,7 +620,7 @@ func (d *Daemon) applyWatchlist(wl watchlist.Watchlist) error {
 	if err != nil {
 		return fmt.Errorf("resolving globs: %w", err)
 	}
-	log.Printf("watcher.ResolveGlobs for persisted watchlist completed in %s", time.Since(resolvePersistedStart))
+	d.debugf("watcher.ResolveGlobs for persisted watchlist completed in %s", time.Since(resolvePersistedStart))
 
 	if d.taintGraph != nil {
 		var derivedPaths []string
@@ -489,7 +633,7 @@ func (d *Daemon) applyWatchlist(wl watchlist.Watchlist) error {
 			if err != nil {
 				return fmt.Errorf("resolving derived watchlist: %w", err)
 			}
-			log.Printf("watcher.ResolveGlobs for derived watchlist completed in %s", time.Since(resolveDerivedStart))
+			d.debugf("watcher.ResolveGlobs for derived watchlist completed in %s", time.Since(resolveDerivedStart))
 			entries = append(entries, derivedEntries...)
 		}
 	}
@@ -584,7 +728,7 @@ func (d *Daemon) applyWatchlist(wl watchlist.Watchlist) error {
 	d.networkWatchMu.Unlock()
 	d.markPromptedNetworkResyncIfWatchlistChanged(networkWatchlistSig)
 
-	log.Printf("loaded %d sensitive paths from %s", len(entries), config.WatchlistPath(d.configDir))
+	d.debugf("loaded %d sensitive paths from %s", len(entries), config.WatchlistPath(d.configDir))
 	d.triggerResolvedNetworkRefresh()
 
 	return nil
@@ -625,9 +769,9 @@ type networkWatchlistSignaturePayload struct {
 }
 
 type networkWatchlistSignatureEntry struct {
-	Path        string                           `json:"path,omitempty"`
-	Destination string                           `json:"destination,omitempty"`
-	Rules       []networkWatchlistSignatureRule  `json:"rules,omitempty"`
+	Path        string                          `json:"path,omitempty"`
+	Destination string                          `json:"destination,omitempty"`
+	Rules       []networkWatchlistSignatureRule `json:"rules,omitempty"`
 }
 
 type networkWatchlistSignatureRule struct {
@@ -1447,6 +1591,7 @@ func (d *Daemon) readFileEvents(ctx context.Context) {
 
 		recorded, ok := d.processor.RecordEvent(e)
 		if ok {
+			d.logLiveEvent(recorded)
 			d.server.Hub().BroadcastTyped("event", recorded)
 		}
 	}
@@ -1488,17 +1633,18 @@ func (d *Daemon) readNetworkEvents(ctx context.Context) {
 		populateEventActor(&e)
 		e.Executable = procutil.ResolveExecutable(e.PID, e.Comm)
 		if !d.prepareNetworkEvent(&e, when) {
-			log.Printf("debug: network event dropped by prepareNetworkEvent pid=%d dst=%s", e.PID, networkEventLogDestination(e))
+			d.debugf("network event dropped by prepareNetworkEvent pid=%d dst=%s", e.PID, networkEventLogDestination(e))
 			continue
 		}
-		log.Printf("debug: network event pid=%d exe=%s dst=%s decision=%s", e.PID, e.Executable, networkEventLogDestination(e), e.Decision)
+		d.debugf("network event pid=%d exe=%s dst=%s decision=%s", e.PID, e.Executable, networkEventLogDestination(e), e.Decision)
 		d.annotateDeniedEventReview(&e, when)
 		recorded, ok := d.processor.RecordEvent(e)
 		if ok {
-			log.Printf("debug: network event recorded id=%s pid=%d dst=%s decision=%s", recorded.ID, recorded.PID, networkEventLogDestination(recorded), recorded.Decision)
+			d.debugf("network event recorded id=%s pid=%d dst=%s decision=%s", recorded.ID, recorded.PID, networkEventLogDestination(recorded), recorded.Decision)
+			d.logLiveEvent(recorded)
 			d.server.Hub().BroadcastTyped("event", recorded)
 		} else {
-			log.Printf("debug: network event deduplicated pid=%d dst=%s decision=%s", e.PID, networkEventLogDestination(e), e.Decision)
+			d.debugf("network event deduplicated pid=%d dst=%s decision=%s", e.PID, networkEventLogDestination(e), e.Decision)
 		}
 	}
 }
@@ -1588,6 +1734,7 @@ func (d *Daemon) readCreateEvents(ctx context.Context) {
 
 		recorded, ok := d.processor.RecordEvent(e)
 		if ok {
+			d.logLiveEvent(recorded)
 			d.server.Hub().BroadcastTyped("event", recorded)
 		}
 	}
