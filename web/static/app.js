@@ -1369,20 +1369,22 @@
         if (!handleResponseState(response)) throw new Error('unauthorized');
         return response.json();
       })
-      .then(function (data) {
-        state.settingsLoaded = true;
-        state.watchlist = data && data.watchlist ? data.watchlist : { files: [], network: [], executables: [] };
-        state.watchlistText = (data && data.watchlist_text) || '';
-        var watchlistInput = document.getElementById('watchlist-input');
-        if (watchlistInput) watchlistInput.value = state.watchlistText;
-        renderWatchlistAccordion();
-        renderLiveLog();
-        renderAuditTable();
-      })
+      .then(applySettingsSnapshot)
       .catch(function () {
         handleRequestFailure();
         setWatchlistStatus(backendState === 'unauthorized' ? 'Unauthorized. Reopen NARC with the current token.' : 'Failed to load watchlist', 'error');
       });
+  }
+
+  function applySettingsSnapshot(data) {
+    state.settingsLoaded = true;
+    state.watchlist = data && data.watchlist ? data.watchlist : { files: [], network: [], executables: [] };
+    state.watchlistText = (data && data.watchlist_text) || '';
+    var watchlistInput = document.getElementById('watchlist-input');
+    if (watchlistInput) watchlistInput.value = state.watchlistText;
+    renderWatchlistAccordion();
+    renderLiveLog();
+    renderAuditTable();
   }
 
   function refreshRulesData() {
@@ -1427,11 +1429,13 @@
       } else if (msg.type === 'event_update' && msg.data) {
         upsertEventRecord(msg.data);
         refreshRulesData();
+      } else if (msg.type === 'settings_update' && msg.data) {
+        applySettingsSnapshot(msg.data);
       } else {
         return;
       }
 
-      if (!state.selectedEventId) state.selectedEventId = msg.data.id || '';
+      if (!state.selectedEventId && msg.data && msg.data.id) state.selectedEventId = msg.data.id;
       renderLiveLog();
       renderPoliciesWorkspace();
       if (state.activeMode === 'audit') renderAuditTable();

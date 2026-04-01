@@ -200,6 +200,9 @@ func executableHostnamePolicyKey(dev uint32, inode uint64, host string, port uin
 }
 
 func parseNetworkAddr(ip string) (netip.Addr, error) {
+	if strings.TrimSpace(ip) == "" {
+		return netip.Addr{}, nil
+	}
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("parse ip %q: %w", ip, err)
@@ -228,6 +231,10 @@ func hashHostname(host string) uint64 {
 }
 
 func copyNetworkAddr(dst []byte, addr netip.Addr) {
+	if !addr.IsValid() {
+		clear(dst)
+		return
+	}
 	if addr.Is4() {
 		copy(dst, addr.AsSlice())
 	} else {

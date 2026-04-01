@@ -46,21 +46,22 @@ Narc lets you define a watchlist for:
 - **network hostnames**: example: `api.openai.com:443`
 - **executables**: example: `/usr/bin/curl`
 
-Any time a file, network hostname, or executable in your watchlist is read, requested, or run, Narc logs the event in the audit history.  You can one-click create policies around these events to block requests or edit the ~/.config/narc/watchlist.toml` directly.
+Any time a file, network hostname, or executable in your watchlist is read, requested, or run, Narc logs the event in the audit history.  You can one-click create policies around these events to block requests or edit the ~/.config/narc/watchlist.yaml` directly.
 
-Example `~/.config/narc/watchlist.toml`:
+Example `~/.config/narc/watchlist.yaml`:
+*id is an optional field that narc will auto-generate if omitted. ids need to be globally unique*
 
-```toml
+```yaml
 files:
     # watch access to anything in ~/.ssh
     - id: db6043af
       path: ~/.ssh/
 
-    # deny all reads to ~/.aws/credentials
+    # deny reads from any executable to ~/.aws/credentials
     - id: 008ccf64
       path: ~/.aws/credentials
       rules:
-        - id: fb78cabd
+        - id: 1
           executable: '*'
           decision: deny
           enabled: true
@@ -69,12 +70,46 @@ files:
     - id: 3da7a644
       path: /home/victor/.config/gcloud/*
       rules:
-        - id: 1
+        - id: 2
           executable: *
           decision: deny
-        - id: 2
+        - id: 3
           executable: /home/victor/bin/google-cloud-sdk/platform/bundledpythonunix/bin/python3
           decision: allow
+
+network:
+    # block curl from making requests to github.com
+    - id: 308981da
+      destination: github.com:443
+      rules:
+        - id: e268d5b0
+          executable: /usr/bin/curl
+          decision: deny
+
+    # watch requests to registry.npmjs.org from any process
+    - id: 812ab543
+      destination: registry.npmjs.org:443
+
+executables:
+    # Block nc from making any connections
+    - id: bb8d8f78
+      path: /usr/bin/nc
+      rules:
+        - id: 4b9a912e
+          resource: '*'
+          type: network
+          decision: deny
+          enabled: true
+
+    # block /usr/bin/cat from reading /tmp/1.txt
+    - id: 906778b8
+      path: /usr/bin/cat
+      rules:
+        - id: 7833ce9a
+          resource: /tmp/1.txt
+          type: file
+          decision: deny
+          enabled: true
 ```
 
 
@@ -132,7 +167,7 @@ NARC stores its local state in `~/.config/narc/`:
 
 - `auth_token`: local API/UI bearer token
 - `config.json`: daemon settings
-- `watchlist.toml`: file and network watchlist entries
+- `watchlist.yaml`: file and network watchlist entries
 - `taint-state.json`: live and historical taint state plus derived watched files
 
 The Watchlist supports wilcards and recursive globbing, so these are all valid:

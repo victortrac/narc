@@ -4,10 +4,14 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/victortrac/narc/internal/events"
+	"github.com/victortrac/narc/internal/review"
+	"github.com/victortrac/narc/internal/watchlist"
 )
 
 func TestHubBroadcastRequiresAuthMessage(t *testing.T) {
@@ -98,6 +102,80 @@ func TestHubRejectsInvalidAuthMessage(t *testing.T) {
 	}
 
 	waitForClientCount(t, hub, 0)
+}
+
+func TestServerBroadcastSettingsSendsWatchlistSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	if err := store.Save(watchlist.Watchlist{
+		Files:   []watchlist.WatchlistEntry{{Path: "/tmp/secret"}},
+		Network: []watchlist.WatchlistEntry{{Destination: "github.com:443"}},
+	}); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+
+	eventCh := make(chan events.Event, 10)
+	processor := events.NewProcessor(eventCh, time.Minute, 10000)
+	silenceStore, err := review.NewStore(filepath.Join(dir, "event-silences.json"))
+	if err != nil {
+		t.Fatalf("NewStore(silences) error: %v", err)
+	}
+
+	srv := NewServer(store, silenceStore, processor, "secret-token", 0, dir, nil, nil, nil, nil)
+	ts := newIPv4Server(t, srv.Handler())
+	defer ts.Close()
+
+	wsURL := "ws" + ts.URL[len("http"):] + "/api/events/ws"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("failed to connect WebSocket: %v", err)
+	}
+	defer conn.Close()
+
+	if err := conn.WriteJSON(map[string]string{
+		"type":  "auth",
+		"token": "secret-token",
+	}); err != nil {
+		t.Fatalf("write auth message: %v", err)
+	}
+
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var ack WSMessage
+	if err := conn.ReadJSON(&ack); err != nil {
+		t.Fatalf("read auth ack: %v", err)
+	}
+	if ack.Type != "auth_ok" {
+		t.Fatalf("auth ack type = %q, want auth_ok", ack.Type)
+	}
+
+	waitForClientCount(t, srv.Hub(), 1)
+
+	if err := srv.BroadcastSettings(); err != nil {
+		t.Fatalf("BroadcastSettings() error: %v", err)
+	}
+
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var msg WSMessage
+	if err := conn.ReadJSON(&msg); err != nil {
+		t.Fatalf("read broadcast message: %v", err)
+	}
+	if msg.Type != "settings_update" {
+		t.Fatalf("broadcast type = %q, want settings_update", msg.Type)
+	}
+
+	payload, ok := msg.Data.(map[string]any)
+	if !ok {
+		t.Fatalf("broadcast payload type = %T, want map[string]any", msg.Data)
+	}
+	if _, ok := payload["watchlist"]; !ok {
+		t.Fatalf("broadcast payload missing watchlist: %#v", payload)
+	}
+	if text, ok := payload["watchlist_text"].(string); !ok || text == "" {
+		t.Fatalf("broadcast payload missing watchlist_text: %#v", payload)
+	}
 }
 
 func TestHubClientCount(t *testing.T) {

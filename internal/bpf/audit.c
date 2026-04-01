@@ -650,6 +650,15 @@ int BPF_PROG(audit_socket_connect, struct socket *sock, struct sockaddr *address
                 exact_key.port = 0;
                 decision = bpf_map_lookup_elem(&executable_network_policy, &exact_key);
             }
+            if (!decision) {
+                __builtin_memset(exact_key.addr, 0, sizeof(exact_key.addr));
+                exact_key.port = port;
+                decision = bpf_map_lookup_elem(&executable_network_policy, &exact_key);
+            }
+            if (!decision) {
+                exact_key.port = 0;
+                decision = bpf_map_lookup_elem(&executable_network_policy, &exact_key);
+            }
         }
     }
     if (!decision) {

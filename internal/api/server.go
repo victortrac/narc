@@ -25,9 +25,28 @@ type Server struct {
 	port      int
 }
 
+type settingsSnapshot struct {
+	Watchlist     watchlist.Watchlist `json:"watchlist"`
+	WatchlistText string              `json:"watchlist_text"`
+}
+
 // NewServer creates a new Server with the given dependencies.
 func NewServer(store *watchlist.Store, silenceStore *review.Store, processor *events.Processor, token string, port int, configDir string, onRuleApply RuleAppliedFunc, onWatchlistUpdate WatchlistUpdatedFunc, onTaintSnapshot TaintSnapshotFunc, onEventUpdated EventUpdatedFunc) *Server {
 	hub := NewHub()
+	originalWatchlistUpdate := onWatchlistUpdate
+	onWatchlistUpdate = func(w watchlist.Watchlist) error {
+		if originalWatchlistUpdate != nil {
+			if err := originalWatchlistUpdate(w); err != nil {
+				return err
+			}
+		}
+		payload, err := settingsPayload(store)
+		if err != nil {
+			return err
+		}
+		hub.BroadcastTyped("settings_update", payload)
+		return nil
+	}
 	if onEventUpdated == nil {
 		onEventUpdated = func(e events.Event) {
 			hub.BroadcastTyped("event_update", e)
@@ -44,6 +63,22 @@ func NewServer(store *watchlist.Store, silenceStore *review.Store, processor *ev
 		token:     token,
 		port:      port,
 	}
+}
+
+func settingsPayload(store *watchlist.Store) (settingsSnapshot, error) {
+	if store == nil {
+		return settingsSnapshot{}, nil
+	}
+
+	watchlistText, err := store.GetText()
+	if err != nil {
+		return settingsSnapshot{}, err
+	}
+
+	return settingsSnapshot{
+		Watchlist:     store.Get(),
+		WatchlistText: watchlistText,
+	}, nil
 }
 
 // Handler returns an http.Handler with all routes wired up and auth middleware applied.
@@ -179,6 +214,15 @@ func parseWatchlistRulesPath(path string) (section, entryID string) {
 // Hub returns the WebSocket hub.
 func (s *Server) Hub() *Hub {
 	return s.hub
+}
+
+func (s *Server) BroadcastSettings() error {
+	payload, err := settingsPayload(s.store)
+	if err != nil {
+		return err
+	}
+	s.hub.BroadcastTyped("settings_update", payload)
+	return nil
 }
 
 // RespondToPromptDecision applies a prompt decision through the shared handler

@@ -23,6 +23,7 @@ import (
 	"github.com/victortrac/narc/internal/taint"
 	"github.com/victortrac/narc/internal/userctx"
 	"github.com/victortrac/narc/internal/watchlist"
+	"gopkg.in/yaml.v3"
 )
 
 func TestNewDaemonCreatesConfig(t *testing.T) {
@@ -1041,6 +1042,81 @@ func TestRefreshResolvedNetworkStateProgramsWildcardPortPolicyForHostOnlyExecuta
 	}
 }
 
+func TestRefreshResolvedNetworkStateProgramsWildcardAddressPolicyForExecutableRule(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "curl")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(executable): %v", err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, err := store.AddEntry("executables", watchlist.WatchlistEntry{Path: executablePath})
+	if err != nil {
+		t.Fatalf("AddEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("executables", entry.ID, watchlist.Rule{
+		Resource: "*",
+		Type:     "network",
+		Decision: "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	expectedDev := executableKernelDeviceForTest(t, executablePath)
+	stat, err := os.Stat(executablePath)
+	if err != nil {
+		t.Fatalf("Stat(executable): %v", err)
+	}
+	sys, ok := stat.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("expected Stat_t for executable, got %T", stat.Sys())
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:  store,
+		loader: loader,
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+	if err := d.refreshResolvedNetworkState(time.Unix(1710000001, 0).UTC()); err != nil {
+		t.Fatalf("refreshResolvedNetworkState() error: %v", err)
+	}
+
+	if len(loader.networkWatchlist) != 0 {
+		t.Fatalf("expected 0 global network watch entries, got %d", len(loader.networkWatchlist))
+	}
+	if len(loader.executableNetPolicies) != 2 {
+		t.Fatalf("expected 2 executable network policies, got %d", len(loader.executableNetPolicies))
+	}
+
+	gotByFamily := make(map[uint16]fakeExecutableNetworkPolicy, len(loader.executableNetPolicies))
+	for _, got := range loader.executableNetPolicies {
+		gotByFamily[got.family] = got
+	}
+
+	for _, family := range []uint16{2, 10} {
+		got, ok := gotByFamily[family]
+		if !ok {
+			t.Fatalf("missing executable network policy for family %d", family)
+		}
+		if got.dev != expectedDev || got.inode != sys.Ino {
+			t.Fatalf("unexpected executable identity in policy: %+v", got)
+		}
+		if got.ip != "" || got.port != 0 {
+			t.Fatalf("unexpected wildcard executable network target: %+v", got)
+		}
+		if got.decision != bpf.DecisionDeny {
+			t.Fatalf("policy decision = %d, want %d", got.decision, bpf.DecisionDeny)
+		}
+	}
+}
+
 func TestRefreshResolvedNetworkStateUpdatesExecutableNetworkPoliciesWithFreshDNS(t *testing.T) {
 	dir := t.TempDir()
 	executablePath := filepath.Join(dir, "brave")
@@ -1728,6 +1804,77 @@ func TestRefreshWatchlistLoopReappliesChangedWatchlist(t *testing.T) {
 	cancel()
 	<-done
 	t.Fatal("expected periodic watchlist refresh to apply updated watchlist")
+}
+
+func TestWatchWatchlistLoopReloadsDirectFileSave(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "watchlist.yaml")
+
+	firstPath := filepath.Join(dir, "first.secret")
+	secondPath := filepath.Join(dir, "second.secret")
+	for _, secretPath := range []string{firstPath, secondPath} {
+		if err := os.WriteFile(secretPath, []byte(secretPath), 0600); err != nil {
+			t.Fatalf("WriteFile(%s) error: %v", secretPath, err)
+		}
+	}
+
+	store, err := watchlist.NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	if err := store.Save(watchlist.Watchlist{Files: []watchlist.WatchlistEntry{{Path: firstPath}}}); err != nil {
+		t.Fatalf("Save(first) error: %v", err)
+	}
+
+	d := &Daemon{
+		configDir:  dir,
+		store:      store,
+		watcher:    watchlist.NewManager(""),
+		inodeCache: make(map[inodeCacheKey]string),
+	}
+
+	if err := d.loadWatchlist(); err != nil {
+		t.Fatalf("loadWatchlist() error: %v", err)
+	}
+	if got := d.resolveInodePathFromPath(t, firstPath); got != firstPath {
+		t.Fatalf("expected first path to be active before file save, got %q", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		d.watchWatchlistLoop(ctx)
+		close(done)
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	updated := watchlist.Watchlist{Files: []watchlist.WatchlistEntry{{Path: secondPath}}}
+	data, err := yaml.Marshal(&updated)
+	if err != nil {
+		t.Fatalf("yaml.Marshal() error: %v", err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatalf("WriteFile(watchlist.yaml) error: %v", err)
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if got := d.resolveInodePathFromPath(t, secondPath); got == secondPath {
+			cancel()
+			<-done
+
+			missing := d.resolveInodePathFromPath(t, firstPath)
+			if !strings.HasPrefix(missing, "inode:") {
+				t.Fatalf("expected first path to be removed after file save, got %q", missing)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+	<-done
+	t.Fatal("expected direct watchlist.yaml save to apply updated watchlist")
 }
 
 func TestLoadWatchlistReloadsExternalNetworkRuleChange(t *testing.T) {

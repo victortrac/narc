@@ -115,6 +115,9 @@ func TestAppJSUsesFragmentBootstrapTokenAndWorkspaceModes(t *testing.T) {
 	if !strings.Contains(js, "type: 'auth'") || !strings.Contains(js, "token: TOKEN") {
 		t.Fatalf("expected websocket auth handshake to remain explicit")
 	}
+	if !strings.Contains(js, "settings_update") || !strings.Contains(js, "applySettingsSnapshot") {
+		t.Fatalf("expected websocket settings snapshot refresh support")
+	}
 }
 
 func TestAppJSPersistsBootstrapTokenAcrossRefresh(t *testing.T) {

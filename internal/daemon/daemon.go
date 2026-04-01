@@ -31,6 +31,7 @@ import (
 	"github.com/victortrac/narc/internal/taint"
 	"github.com/victortrac/narc/internal/userctx"
 	"github.com/victortrac/narc/internal/watchlist"
+	"golang.org/x/sys/unix"
 )
 
 // nativeEndian holds the machine's native byte order, detected at init time.
@@ -493,6 +494,7 @@ func Run(ctx context.Context, d *Daemon, noBPF bool) error {
 		go d.refreshProviderCache(runCtx)
 		go d.refreshResolvedNetworkLoop(runCtx)
 	}
+	go d.watchWatchlistLoop(runCtx)
 	go d.refreshWatchlistLoop(runCtx)
 
 	d.infof("narc daemon starting on %s", auth.BootstrapURL(d.config.Port, d.token))
@@ -561,6 +563,85 @@ func (d *Daemon) refreshWatchlistLoop(ctx context.Context) {
 		case <-ticker.C:
 			if err := d.loadWatchlist(); err != nil {
 				log.Printf("warning: refreshing watchlist: %v", err)
+			}
+		}
+	}
+}
+
+func (d *Daemon) watchWatchlistLoop(ctx context.Context) {
+	if d.store == nil {
+		return
+	}
+
+	watchlistPath := d.store.Path()
+	if watchlistPath == "" {
+		return
+	}
+
+	dir := filepath.Dir(watchlistPath)
+	target := filepath.Base(watchlistPath)
+
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	if err != nil {
+		log.Printf("warning: starting watchlist file watcher: %v", err)
+		return
+	}
+	defer unix.Close(fd)
+
+	if _, err := unix.InotifyAddWatch(fd, dir, unix.IN_CLOSE_WRITE|unix.IN_MOVED_TO|unix.IN_CREATE); err != nil {
+		log.Printf("warning: watching watchlist directory %s: %v", dir, err)
+		return
+	}
+
+	buf := make([]byte, 4096)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		n, err := unix.Read(fd, buf)
+		if err != nil {
+			switch {
+			case errors.Is(err, unix.EINTR):
+				continue
+			case errors.Is(err, unix.EAGAIN):
+				time.Sleep(10 * time.Millisecond)
+				continue
+			default:
+				log.Printf("warning: reading watchlist file events: %v", err)
+				return
+			}
+		}
+		if n < unix.SizeofInotifyEvent {
+			continue
+		}
+
+		for offset := 0; offset+unix.SizeofInotifyEvent <= n; {
+			event := (*unix.InotifyEvent)(unsafe.Pointer(&buf[offset]))
+			offset += unix.SizeofInotifyEvent
+
+			nameLen := int(event.Len)
+			if offset+nameLen > n {
+				break
+			}
+
+			name := strings.TrimRight(string(buf[offset:offset+nameLen]), "\x00")
+			offset += nameLen
+
+			if name != target {
+				continue
+			}
+
+			if err := d.loadWatchlist(); err != nil {
+				log.Printf("warning: refreshing watchlist after file save: %v", err)
+				continue
+			}
+			if d.server != nil {
+				if err := d.server.BroadcastSettings(); err != nil {
+					log.Printf("warning: broadcasting watchlist settings after file save: %v", err)
+				}
 			}
 		}
 	}
@@ -907,6 +988,34 @@ func resolveNetworkWatchEntriesFromTargets(targetsByResource map[string][]resolv
 	return entries
 }
 
+func filterResolvedNetworkTargets(targetsByResource map[string][]resolvedNetworkTarget, resources []string) map[string][]resolvedNetworkTarget {
+	resources = normalizeUniqueNetworkResources(resources)
+	filtered := make(map[string][]resolvedNetworkTarget, len(resources))
+	for _, resource := range resources {
+		if targets, ok := targetsByResource[resource]; ok {
+			filtered[resource] = targets
+		}
+	}
+	return filtered
+}
+
+func wildcardExecutableNetworkTargets(resource string) ([]resolvedNetworkTarget, bool) {
+	resource, ok := watchlist.NormalizeNetworkResource(resource)
+	if !ok {
+		return nil, false
+	}
+
+	host, port, ok := watchlist.ParseNetworkResource(resource)
+	if !ok || host != "*" {
+		return nil, false
+	}
+
+	return []resolvedNetworkTarget{
+		{family: syscall.AF_INET, port: port},
+		{family: syscall.AF_INET6, port: port},
+	}, true
+}
+
 func (d *Daemon) resolveExecutableNetworkPoliciesFromTargets(wl watchlist.Watchlist, targetsByResource map[string][]resolvedNetworkTarget) map[executableNetworkPolicyCacheKey]uint8 {
 	if d.store == nil {
 		return nil
@@ -921,7 +1030,11 @@ func (d *Daemon) resolveExecutableNetworkPoliciesFromTargets(wl watchlist.Watchl
 
 		targets := targetsByResource[resource]
 		if len(targets) == 0 {
-			return
+			if wildcardTargets, ok := wildcardExecutableNetworkTargets(resource); ok {
+				targets = wildcardTargets
+			} else {
+				return
+			}
 		}
 
 		lookupExecutable := executable
@@ -1002,9 +1115,9 @@ func (d *Daemon) refreshResolvedNetworkState(when time.Time) error {
 	}
 
 	wl := d.store.Get()
-	targetsByResource := d.resolveFreshNetworkTargetsByResource(collectNetworkWatchResources(wl), when)
-	newNetworkWatchCache := resolveNetworkWatchEntriesFromTargets(targetsByResource)
-	newExecutableNetCache := d.resolveExecutableNetworkPoliciesFromTargets(wl, targetsByResource)
+	policyTargetsByResource := d.resolveFreshNetworkTargetsByResource(collectNetworkWatchResources(wl), when)
+	newNetworkWatchCache := resolveNetworkWatchEntriesFromTargets(filterResolvedNetworkTargets(policyTargetsByResource, wl.NetworkDestinations()))
+	newExecutableNetCache := d.resolveExecutableNetworkPoliciesFromTargets(wl, policyTargetsByResource)
 	oldNetworkWatchCache := d.snapshotNetworkWatchCache()
 	oldExecutableNetCache := d.snapshotExecutableNetworkPolicyCache()
 
@@ -2953,7 +3066,16 @@ func (d *Daemon) resolveExecutableNetworkPolicies(wl watchlist.Watchlist, when t
 			return
 		}
 
-		for _, target := range d.resolveNetworkPolicyTargetsFresh(resource, when) {
+		targets := d.resolveNetworkPolicyTargetsFresh(resource, when)
+		if len(targets) == 0 {
+			if wildcardTargets, ok := wildcardExecutableNetworkTargets(resource); ok {
+				targets = wildcardTargets
+			} else {
+				return
+			}
+		}
+
+		for _, target := range targets {
 			policies[executableNetworkPolicyCacheKey{
 				dev:    dev,
 				inode:  inode,
