@@ -273,6 +273,30 @@ func TestAppJSDisplaysPIDAndNetworkIPDetails(t *testing.T) {
 	}
 }
 
+func TestAppJSTreatsPidZeroAsUnavailableInEventDisplay(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	displayPattern := regexp.MustCompile(`function displayEventExecutable\(event\) \{[\s\S]{0,220}pid === 0[\s\S]{0,80}return exe;`)
+	if !displayPattern.MatchString(js) {
+		t.Fatalf("expected displayEventExecutable to treat pid 0 as unavailable")
+	}
+
+	if !strings.Contains(js, "displayEventPid(event)") {
+		t.Fatalf("expected focus panel PID chip to treat pid 0 as unavailable")
+	}
+	pidPattern := regexp.MustCompile(`function displayEventPid\(event\) \{[\s\S]{0,200}pid === 0[\s\S]{0,80}return '';`)
+	if !pidPattern.MatchString(js) {
+		t.Fatalf("expected shared PID formatter to treat pid 0 as unavailable")
+	}
+
+	if !strings.Contains(js, "(pid ? '<span class=\"meta-chip\">PID ' + esc(pid) + '</span>' : '')") {
+		t.Fatalf("expected focus panel to omit the PID chip when pid is unavailable")
+	}
+	if strings.Contains(js, "'<span class=\"meta-chip\">PID ' + esc(displayEventPid(event)) + '</span>'") {
+		t.Fatalf("expected focus panel to stop rendering an unconditional PID chip")
+	}
+}
+
 func TestAppJSRemovesOldLiveLogExecutableResourceInterpolation(t *testing.T) {
 	js := readStaticFile(t, "static/app.js")
 

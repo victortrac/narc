@@ -284,8 +284,14 @@
   function displayEventExecutable(event) {
     var exe = eventExecutable(event);
     var pid = event && event.pid;
-    if (pid === null || pid === undefined || pid === '') return exe;
+    if (pid === null || pid === undefined || pid === '' || pid === 0) return exe;
     return exe + ' (PID: ' + String(pid) + ')';
+  }
+
+  function displayEventPid(event) {
+    var pid = event && event.pid;
+    if (pid === null || pid === undefined || pid === '' || pid === 0) return '';
+    return String(pid);
   }
 
   function displayEventResource(event) {
@@ -586,6 +592,7 @@
     var actor = formatActor(event);
     var futureState = renderFutureStateBadge(event);
     var controls = renderLiveRowActions(event);
+    var pid = displayEventPid(event);
     panel.innerHTML =
       '<div class="focus-summary">' +
         '<div class="focus-header">' +
@@ -603,7 +610,7 @@
           '</div>' +
         '</div>' +
         '<div class="focus-meta">' +
-          '<span class="meta-chip">PID ' + esc(event && event.pid !== null && event && event.pid !== undefined && event.pid !== '' ? event.pid : '') + '</span>' +
+          (pid ? '<span class="meta-chip">PID ' + esc(pid) + '</span>' : '') +
           (actor ? '<span class="meta-chip">' + esc(actor) + '</span>' : '') +
           (event.tainted ? '<span class="taint-chip">' + esc(event.taint_reason || 'tainted') + '</span>' : '<span class="meta-chip">clean</span>') +
         '</div>' +
