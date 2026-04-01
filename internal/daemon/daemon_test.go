@@ -2407,6 +2407,120 @@ func TestHandleProcessExitIgnoresMissingTaintedMarker(t *testing.T) {
 	}
 }
 
+func TestDebugLoggingHonorsVerbosity(t *testing.T) {
+	prevWriter := log.Writer()
+	prevFlags := log.Flags()
+	prevPrefix := log.Prefix()
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	log.SetPrefix("")
+	defer func() {
+		log.SetOutput(prevWriter)
+		log.SetFlags(prevFlags)
+		log.SetPrefix(prevPrefix)
+	}()
+
+	infoDaemon := &Daemon{verbosity: VerbosityInfo}
+	infoDaemon.debugf("network event pid=%d", 42)
+	if got := logs.String(); got != "" {
+		t.Fatalf("expected info verbosity to suppress debug logs, got %q", got)
+	}
+
+	debugDaemon := &Daemon{verbosity: VerbosityDebug}
+	debugDaemon.debugf("network event pid=%d", 42)
+	if got := strings.TrimSpace(logs.String()); got != "debug: network event pid=42" {
+		t.Fatalf("debug log = %q, want %q", got, "debug: network event pid=42")
+	}
+}
+
+func TestLogLiveEventFormatsEnrichedEventShapes(t *testing.T) {
+	prevWriter := log.Writer()
+	prevFlags := log.Flags()
+	prevPrefix := log.Prefix()
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	log.SetPrefix("")
+	defer func() {
+		log.SetOutput(prevWriter)
+		log.SetFlags(prevFlags)
+		log.SetPrefix(prevPrefix)
+	}()
+
+	tests := []struct {
+		name  string
+		event events.Event
+		want  string
+	}{
+		{
+			name: "hostname plus ip",
+			event: events.Event{
+				Timestamp:       time.Unix(1710000000, 0).UTC(),
+				Executable:      "/opt/brave-bin/brave",
+				PID:             1234,
+				DestinationHost: "github.com",
+				DestinationIP:   "123.123.123.123",
+				DestinationPort: 443,
+				Decision:        "denied",
+				Tainted:         true,
+				ProviderTags:    []string{"aws"},
+			},
+			want: "info: 16:00:00 | DENIED | /opt/brave-bin/brave (PID: 1234) -> github.com:443 (IP: 123.123.123.123:443) | aws",
+		},
+		{
+			name: "ip only network event",
+			event: events.Event{
+				Timestamp:       time.Unix(1710000000, 0).UTC(),
+				Executable:      "/usr/bin/curl",
+				PID:             1234,
+				DestinationIP:   "203.0.113.5",
+				DestinationPort: 80,
+				Decision:        "denied",
+				Tainted:         false,
+			},
+			want: "info: 16:00:00 | DENIED | /usr/bin/curl (PID: 1234) -> 203.0.113.5:80 | clean",
+		},
+		{
+			name: "file event with full path",
+			event: events.Event{
+				Timestamp:  time.Unix(1710000000, 0).UTC(),
+				Type:       events.FileAccess,
+				Executable: "/usr/bin/cat",
+				PID:        4321,
+				FilePath:   "/home/victor/.ssh/id_rsa",
+				Decision:   "denied",
+				Tainted:    false,
+			},
+			want: "info: 16:00:00 | DENIED | /usr/bin/cat (PID: 4321) -> /home/victor/.ssh/id_rsa | clean",
+		},
+		{
+			name: "pid omitted when unavailable",
+			event: events.Event{
+				Timestamp:       time.Unix(1710000000, 0).UTC(),
+				Executable:      "/usr/bin/curl",
+				DestinationHost: "api.openai.com",
+				DestinationIP:   "104.18.33.45",
+				DestinationPort: 443,
+				Decision:        "denied",
+				Tainted:         false,
+			},
+			want: "info: 16:00:00 | DENIED | /usr/bin/curl -> api.openai.com:443 (IP: 104.18.33.45:443) | clean",
+		},
+	}
+
+	d := &Daemon{verbosity: VerbosityInfo}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs.Reset()
+			d.logLiveEvent(tt.event)
+			if got := strings.TrimSpace(logs.String()); got != tt.want {
+				t.Fatalf("live event log = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRecordCreatedFileAddsDerivedWatchlistAndPersists(t *testing.T) {
 	dir := t.TempDir()
 	store, err := taint.NewStore(config.TaintStatePath(dir))
