@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bmatcuk/doublestar/v4"
 )
 
 // Watchlist is the top-level structure persisted to watchlist.yaml.
@@ -96,36 +98,65 @@ func MatchesPath(pattern, value string) bool {
 	return globMatchPath(pattern, value)
 }
 
-// FormatNetworkResource normalizes a host:port or IP:port resource, bracketing IPv6.
+// MatchesNetworkResource reports whether the resource pattern matches the value.
+// A pattern without a port matches any port for the given host/IP.
+func MatchesNetworkResource(pattern, value string) bool {
+	patternHost, patternPort, okPattern := ParseNetworkResource(pattern)
+	valueHost, valuePort, okValue := ParseNetworkResource(value)
+	if !okPattern || !okValue {
+		return globMatchPath(pattern, value)
+	}
+	if patternPort != 0 && patternPort != valuePort {
+		return false
+	}
+	if patternHost == valueHost || patternHost == "*" {
+		return true
+	}
+	if net.ParseIP(patternHost) != nil || net.ParseIP(valueHost) != nil {
+		return false
+	}
+	matched, err := doublestar.Match(patternHost, valueHost)
+	if err != nil {
+		return false
+	}
+	return matched
+}
+
+// FormatNetworkResource normalizes a network resource. When port is 0, the
+// returned value is host-only and matches any port.
 func FormatNetworkResource(host string, port uint16) string {
-	host = strings.TrimSpace(host)
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			host = ip4.String()
-		} else {
-			host = ip.String()
-		}
-	} else {
-		host = strings.TrimSuffix(strings.ToLower(host), ".")
+	host = normalizeNetworkHost(host)
+	if port == 0 {
+		return host
 	}
 	return net.JoinHostPort(host, strconv.FormatUint(uint64(port), 10))
 }
 
-// ParseNetworkResource parses a network resource of the form host:port.
+// ParseNetworkResource parses a network resource of the form host or host:port.
+// A resource without a port matches any port and is returned with port 0.
 func ParseNetworkResource(value string) (string, uint16, bool) {
-	host, portValue, err := net.SplitHostPort(value)
-	if err != nil {
+	value = strings.TrimSpace(value)
+	if value == "" {
 		return "", 0, false
 	}
 
-	port, err := strconv.ParseUint(portValue, 10, 16)
-	if err != nil {
+	if host, portValue, err := net.SplitHostPort(value); err == nil {
+		port, err := strconv.ParseUint(portValue, 10, 16)
+		if err != nil {
+			return "", 0, false
+		}
+		host = normalizeNetworkHost(host)
+		if host == "" {
+			return "", 0, false
+		}
+		return host, uint16(port), true
+	}
+
+	host := normalizeNetworkHost(value)
+	if host == "" {
 		return "", 0, false
 	}
-	if strings.TrimSpace(host) == "" {
-		return "", 0, false
-	}
-	return host, uint16(port), true
+	return host, 0, true
 }
 
 // NormalizeNetworkResource parses and re-formats a network resource.
@@ -135,4 +166,21 @@ func NormalizeNetworkResource(value string) (string, bool) {
 		return "", false
 	}
 	return FormatNetworkResource(host, port), true
+}
+
+func normalizeNetworkHost(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4.String()
+		}
+		return ip.String()
+	}
+	return strings.TrimSuffix(strings.ToLower(host), ".")
 }

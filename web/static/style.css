@@ -913,7 +913,7 @@ h3 {
   gap: 10px;
   padding: 10px 14px;
   cursor: pointer;
-  transition: background 100ms ease;
+  transition: background 100ms ease, opacity 320ms ease;
   border-bottom: 1px solid rgba(255, 255, 255, 0.03);
 }
 
@@ -927,6 +927,25 @@ h3 {
 
 .wl-entry-row:hover {
   filter: brightness(1.06);
+}
+
+.wl-entry-row-pending-delete {
+  cursor: default;
+  opacity: 0.68;
+}
+
+.wl-entry-row-pending-delete:hover {
+  filter: none;
+}
+
+.wl-entry-row-pending-delete .wl-entry-path,
+.wl-entry-row-pending-delete .wl-rule-badge,
+.wl-entry-row-pending-delete .wl-no-rules {
+  text-decoration: line-through;
+}
+
+.wl-entry-row.wl-pending-delete-fading {
+  opacity: 0;
 }
 
 .wl-entry-arrow {
@@ -1007,6 +1026,24 @@ h3 {
   color: #f85149;
 }
 
+.wl-entry-row-pending-delete .wl-entry-delete,
+.wl-entry-delete-undo {
+  opacity: 1;
+}
+
+.wl-entry-delete-undo {
+  background: rgba(88, 166, 255, 0.16);
+  color: #58a6ff;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 4px 10px;
+}
+
+.wl-entry-delete-undo:hover {
+  background: rgba(88, 166, 255, 0.24);
+  color: #8dc1ff;
+}
+
 /* ── Watchlist Rules Panel (expanded) ── */
 
 .wl-rules-panel {
@@ -1032,6 +1069,10 @@ h3 {
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.03);
   transition: opacity 150ms ease, box-shadow 150ms ease;
+}
+
+.wl-rule-card.wl-pending-delete-fading {
+  opacity: 0;
 }
 
 .wl-rule-drag-handle {
@@ -1063,6 +1104,22 @@ h3 {
 
 .wl-rule-card.wl-rule-drag-over {
   box-shadow: 0 -2px 0 0 var(--accent);
+}
+
+.wl-rule-card-pending-delete {
+  opacity: 0.68;
+}
+
+.wl-rule-card-pending-delete .wl-rule-order,
+.wl-rule-card-pending-delete .wl-rule-decision,
+.wl-rule-card-pending-delete .wl-rule-target,
+.wl-rule-card-pending-delete .wl-rule-status {
+  text-decoration: line-through;
+}
+
+.wl-rule-card-pending-delete .wl-rule-drag-handle {
+  cursor: default;
+  opacity: 0.18;
 }
 
 .wl-rule-card[data-decision="allow"] {
@@ -1142,6 +1199,16 @@ h3 {
 .wl-rule-action-btn-delete:hover {
   background: rgba(248, 81, 73, 0.2);
   color: #f85149;
+}
+
+.wl-rule-action-btn-undo {
+  background: rgba(88, 166, 255, 0.16);
+  color: #58a6ff;
+}
+
+.wl-rule-action-btn-undo:hover {
+  background: rgba(88, 166, 255, 0.24);
+  color: #8dc1ff;
 }
 
 .wl-add-rule-btn {
@@ -1287,6 +1354,7 @@ h3 {
   color: var(--mono-tint);
   border-bottom: 1px solid rgba(255, 255, 255, 0.03);
   cursor: pointer;
+  user-select: text;
 }
 
 .live-log-row:hover {

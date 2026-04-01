@@ -616,7 +616,7 @@ func (d *Daemon) applyWatchlist(wl watchlist.Watchlist) error {
 	}
 
 	resolvePersistedStart := time.Now()
-	entries, err := d.watcher.ResolveGlobs(wl.FilePaths())
+	entries, err := d.watcher.ResolveGlobs(collectFileWatchResources(wl))
 	if err != nil {
 		return fmt.Errorf("resolving globs: %w", err)
 	}
@@ -739,6 +739,18 @@ func collectNetworkWatchResources(wl watchlist.Watchlist) []string {
 	for _, entry := range wl.Executables {
 		for _, r := range entry.Rules {
 			if r.Type == "network" && r.IsEnabled() && !r.IsExpired() && r.Resource != "" {
+				resources = append(resources, r.Resource)
+			}
+		}
+	}
+	return resources
+}
+
+func collectFileWatchResources(wl watchlist.Watchlist) []string {
+	resources := append([]string(nil), wl.FilePaths()...)
+	for _, entry := range wl.Executables {
+		for _, r := range entry.Rules {
+			if r.Type == "file" && r.IsEnabled() && !r.IsExpired() && r.Resource != "" {
 				resources = append(resources, r.Resource)
 			}
 		}
@@ -1783,44 +1795,67 @@ func (d *Daemon) readExecEvents(ctx context.Context) {
 		d.recordExecTaint(pid, exe, when)
 		pidTgid := uint64(pid)<<32 | uint64(tgid)
 
-		// Pre-populate BPF policy map for all known file rules on this exe.
 		wl := d.store.Get()
-		for _, entry := range wl.Files {
-			for _, r := range entry.Rules {
-				if !r.IsEnabled() || r.IsExpired() {
-					continue
-				}
-				if !watchlist.MatchesExecutable(r.Executable, exe) {
-					continue
-				}
-
-				var decision uint8
-				switch r.Decision {
-				case "allow":
-					decision = bpf.DecisionAllow
-				case "deny":
-					decision = bpf.DecisionDeny
-				default:
-					continue
-				}
-
-				// Find matching inodes via inodeCache. For glob resource
-				// values we may match multiple files.
-				d.inodeMu.RLock()
-				for k, p := range d.inodeCache {
-					if !watchlist.MatchesPath(entry.Path, p) {
-						continue
-					}
-					if err := d.loader.SetPolicy(pidTgid, k.dev, k.inode, decision); err != nil {
-						log.Printf("warning: pre-populating policy for pid %d: %v", pid, err)
-					}
-				}
-				d.inodeMu.RUnlock()
-			}
-		}
+		d.prepopulateFilePoliciesForExecutable(pidTgid, exe, wl)
 
 		d.syncExecutableNetworkPolicies(pid, exe, when)
 		d.syncTaintedProcessNetworkPolicy(pid)
+	}
+}
+
+func (d *Daemon) prepopulateFilePoliciesForExecutable(pidTgid uint64, executable string, wl watchlist.Watchlist) {
+	if d.loader == nil {
+		return
+	}
+
+	applyRule := func(resourcePattern, decisionName string) {
+		var decision uint8
+		switch decisionName {
+		case "allow":
+			decision = bpf.DecisionAllow
+		case "deny":
+			decision = bpf.DecisionDeny
+		default:
+			return
+		}
+
+		d.inodeMu.RLock()
+		defer d.inodeMu.RUnlock()
+		for k, p := range d.inodeCache {
+			if !watchlist.MatchesPath(resourcePattern, p) {
+				continue
+			}
+			if err := d.loader.SetPolicy(pidTgid, k.dev, k.inode, decision); err != nil {
+				log.Printf("warning: pre-populating policy for pid %d: %v", pidTgid>>32, err)
+			}
+		}
+	}
+
+	for _, entry := range wl.Files {
+		for _, r := range entry.Rules {
+			if !r.IsEnabled() || r.IsExpired() {
+				continue
+			}
+			if !watchlist.MatchesExecutable(r.Executable, executable) {
+				continue
+			}
+			applyRule(entry.Path, r.Decision)
+		}
+	}
+
+	for _, entry := range wl.Executables {
+		if !watchlist.MatchesExecutable(entry.Path, executable) {
+			continue
+		}
+		for _, r := range entry.Rules {
+			if !r.IsEnabled() || r.IsExpired() {
+				continue
+			}
+			if r.Type != "file" || r.Resource == "" {
+				continue
+			}
+			applyRule(r.Resource, r.Decision)
+		}
 	}
 }
 
@@ -2263,7 +2298,7 @@ func (d *Daemon) matchWatchlistHostnameByIP(ip string, port uint16, when time.Ti
 	var hosts []watchedHost
 	for _, entry := range wl.Network {
 		host, entryPort, ok := watchlist.ParseNetworkResource(entry.Destination)
-		if !ok || entryPort != port {
+		if !ok || (entryPort != 0 && entryPort != port) {
 			continue
 		}
 		if net.ParseIP(host) != nil {

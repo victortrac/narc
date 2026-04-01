@@ -240,6 +240,31 @@ func TestGenerateID(t *testing.T) {
 	}
 }
 
+func TestParseNetworkResourceHostOnlyMatchesAnyPort(t *testing.T) {
+	host, port, ok := ParseNetworkResource("google.com")
+	if !ok {
+		t.Fatal("expected host-only network resource to parse")
+	}
+	if host != "google.com" || port != 0 {
+		t.Fatalf("ParseNetworkResource() = (%q, %d), want (%q, %d)", host, port, "google.com", 0)
+	}
+
+	normalized, ok := NormalizeNetworkResource("google.com")
+	if !ok {
+		t.Fatal("expected host-only network resource to normalize")
+	}
+	if normalized != "google.com" {
+		t.Fatalf("NormalizeNetworkResource() = %q, want %q", normalized, "google.com")
+	}
+
+	if !MatchesNetworkResource("google.com", "google.com:443") {
+		t.Fatal("expected host-only rule to match a specific port")
+	}
+	if MatchesNetworkResource("google.com:80", "google.com:443") {
+		t.Fatal("expected explicit-port rule to reject a different port")
+	}
+}
+
 func containsString(s, substr string) bool {
 	return len(s) >= len(substr) && (s == substr || len(substr) == 0 ||
 		func() bool {

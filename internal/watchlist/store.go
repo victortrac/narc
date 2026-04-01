@@ -521,7 +521,7 @@ func (s *Store) HasNetworkEntry(destination string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, entry := range s.wl.Network {
-		if entry.Destination == destination {
+		if MatchesNetworkResource(entry.Destination, destination) {
 			return true
 		}
 	}
@@ -555,7 +555,7 @@ func (s *Store) LookupRule(executable, resourceType, resourceValue string) (Rule
 		}
 	case "network":
 		for _, entry := range s.wl.Network {
-			if entry.Destination != resourceValue {
+			if !MatchesNetworkResource(entry.Destination, resourceValue) {
 				continue
 			}
 			for _, r := range entry.Rules {
@@ -579,6 +579,12 @@ func (s *Store) LookupRule(executable, resourceType, resourceValue string) (Rule
 				continue
 			}
 			if r.Type != resourceType {
+				continue
+			}
+			if resourceType == "network" {
+				if MatchesNetworkResource(r.Resource, resourceValue) {
+					candidates = append(candidates, r)
+				}
 				continue
 			}
 			if globMatchPath(r.Resource, resourceValue) {

@@ -931,6 +931,68 @@ func TestRefreshResolvedNetworkStateProgramsExecutableNetworkPolicyForExactExecu
 	}
 }
 
+func TestRefreshResolvedNetworkStateProgramsWildcardPortPolicyForHostOnlyExecutableRule(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "curl")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(executable): %v", err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, err := store.AddEntry("executables", watchlist.WatchlistEntry{Path: executablePath})
+	if err != nil {
+		t.Fatalf("AddEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("executables", entry.ID, watchlist.Rule{
+		Resource: "github.com",
+		Type:     "network",
+		Decision: "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	expectedDev := executableKernelDeviceForTest(t, executablePath)
+	stat, err := os.Stat(executablePath)
+	if err != nil {
+		t.Fatalf("Stat(executable): %v", err)
+	}
+	sys, ok := stat.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("expected Stat_t for executable, got %T", stat.Sys())
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:       store,
+		loader:      loader,
+		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.114.4")}}},
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+	if err := d.refreshResolvedNetworkState(time.Unix(1710000001, 0).UTC()); err != nil {
+		t.Fatalf("refreshResolvedNetworkState() error: %v", err)
+	}
+
+	if len(loader.executableNetPolicies) != 1 {
+		t.Fatalf("expected 1 executable network policy, got %d", len(loader.executableNetPolicies))
+	}
+	got := loader.executableNetPolicies[0]
+	if got.dev != expectedDev || got.inode != sys.Ino {
+		t.Fatalf("unexpected executable identity in policy: %+v", got)
+	}
+	if got.family != 2 || got.ip != "140.82.114.4" || got.port != 0 {
+		t.Fatalf("unexpected executable network target: %+v", got)
+	}
+	if got.decision != bpf.DecisionDeny {
+		t.Fatalf("policy decision = %d, want %d", got.decision, bpf.DecisionDeny)
+	}
+}
+
 func TestRefreshResolvedNetworkStateUpdatesExecutableNetworkPoliciesWithFreshDNS(t *testing.T) {
 	dir := t.TempDir()
 	executablePath := filepath.Join(dir, "brave")
@@ -1393,6 +1455,112 @@ func TestApplyWatchlistReloadsSensitiveInodes(t *testing.T) {
 	missing := d.resolveInodePath(firstEntries[0].Dev, firstEntries[0].Inode)
 	if !strings.HasPrefix(missing, "inode:") {
 		t.Fatalf("old inode should no longer resolve to a path, got %q", missing)
+	}
+}
+
+func TestApplyWatchlistIncludesExecutableFileRuleResources(t *testing.T) {
+	dir := t.TempDir()
+
+	resourcePath := filepath.Join(dir, "watched.txt")
+	if err := os.WriteFile(resourcePath, []byte("secret"), 0600); err != nil {
+		t.Fatalf("WriteFile(resourcePath) error: %v", err)
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		watcher:    watchlist.NewManager(""),
+		loader:     loader,
+		inodeCache: make(map[inodeCacheKey]string),
+	}
+
+	wl := watchlist.Watchlist{
+		Executables: []watchlist.WatchlistEntry{
+			{
+				Path: "/usr/bin/cat",
+				Rules: []watchlist.Rule{
+					{
+						Resource: resourcePath,
+						Type:     "file",
+						Decision: "deny",
+					},
+				},
+			},
+		},
+	}
+
+	if err := d.applyWatchlist(wl); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+
+	entries, err := d.watcher.ResolveGlobs([]string{resourcePath})
+	if err != nil {
+		t.Fatalf("ResolveGlobs(resourcePath) error: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 inode entry for watched resource, got %d", len(entries))
+	}
+
+	if got := d.resolveInodePath(entries[0].Dev, entries[0].Inode); got != resourcePath {
+		t.Fatalf("resolveInodePath() = %q, want %q", got, resourcePath)
+	}
+	if len(loader.added) != 1 {
+		t.Fatalf("added count = %d, want 1", len(loader.added))
+	}
+}
+
+func TestPrepopulateFilePoliciesForExecutableIncludesExecutableFileRules(t *testing.T) {
+	dir := t.TempDir()
+
+	resourcePath := filepath.Join(dir, "watched.txt")
+	if err := os.WriteFile(resourcePath, []byte("secret"), 0600); err != nil {
+		t.Fatalf("WriteFile(resourcePath) error: %v", err)
+	}
+
+	entries, err := watchlist.NewManager("").ResolveGlobs([]string{resourcePath})
+	if err != nil {
+		t.Fatalf("ResolveGlobs(resourcePath) error: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 inode entry for watched resource, got %d", len(entries))
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		loader: loader,
+		inodeCache: map[inodeCacheKey]string{
+			newInodeCacheKey(entries[0].Dev, entries[0].Inode): resourcePath,
+		},
+	}
+
+	wl := watchlist.Watchlist{
+		Executables: []watchlist.WatchlistEntry{
+			{
+				Path: "/usr/bin/cat",
+				Rules: []watchlist.Rule{
+					{
+						Resource: resourcePath,
+						Type:     "file",
+						Decision: "deny",
+					},
+				},
+			},
+		},
+	}
+
+	pidTgid := uint64(101)<<32 | uint64(202)
+	d.prepopulateFilePoliciesForExecutable(pidTgid, "/usr/bin/cat", wl)
+
+	if len(loader.filePolicies) != 1 {
+		t.Fatalf("SetPolicy() calls = %d, want 1", len(loader.filePolicies))
+	}
+	if loader.filePolicies[0].pidTgid != pidTgid {
+		t.Fatalf("SetPolicy() pidTgid = %d, want %d", loader.filePolicies[0].pidTgid, pidTgid)
+	}
+	if loader.filePolicies[0].dev != entries[0].Dev || loader.filePolicies[0].inode != entries[0].Inode {
+		t.Fatalf("SetPolicy() target = (%d,%d), want (%d,%d)", loader.filePolicies[0].dev, loader.filePolicies[0].inode, entries[0].Dev, entries[0].Inode)
+	}
+	if loader.filePolicies[0].decision != bpf.DecisionDeny {
+		t.Fatalf("SetPolicy() decision = %d, want %d", loader.filePolicies[0].decision, bpf.DecisionDeny)
 	}
 }
 
@@ -1987,6 +2155,38 @@ func TestResolveNetworkAccessDecisionMatchesIPRuleWhenHostnamePresent(t *testing
 		Executable:      "/opt/brave-bin/brave",
 		DestinationHost: "github.com",
 		DestinationIP:   "140.82.112.4",
+		DestinationPort: 443,
+	}
+
+	if got := d.resolveNetworkAccessDecision(event); got != "denied" {
+		t.Fatalf("resolveNetworkAccessDecision() = %q, want %q", got, "denied")
+	}
+}
+
+func TestResolveNetworkAccessDecisionMatchesHostOnlyExecutableRule(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, err := store.AddEntry("executables", watchlist.WatchlistEntry{Path: "/usr/bin/curl"})
+	if err != nil {
+		t.Fatalf("AddEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("executables", entry.ID, watchlist.Rule{
+		Resource: "google.com",
+		Type:     "network",
+		Decision: "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	d := &Daemon{store: store}
+	event := &events.Event{
+		Type:            events.NetworkConnect,
+		Executable:      "/usr/bin/curl",
+		DestinationHost: "google.com",
+		DestinationIP:   "142.250.190.14",
 		DestinationPort: 443,
 	}
 
