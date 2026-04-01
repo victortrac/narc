@@ -305,6 +305,22 @@ func TestAppJSRemovesOldLiveLogExecutableResourceInterpolation(t *testing.T) {
 	}
 }
 
+func TestAppJSSupportsJumpingFromSelectedEventToMatchingWatchlistTargets(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		"jumpToMatchingRuleForSelectedEvent",
+		"Show Matching Rule in Watchlist",
+		"Show Matching Watch in Watchlist",
+		"scrollIntoView",
+		"focus-jump-action",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for selected-event watchlist jumps", marker)
+		}
+	}
+}
+
 func TestStyleCSSKeepsHiddenViewsHiddenAndUsesSplitShell(t *testing.T) {
 	css := readStaticFile(t, "static/style.css")
 
@@ -363,6 +379,21 @@ func TestStyleCSSIncludesWatchlistAccordionStyles(t *testing.T) {
 	} {
 		if !strings.Contains(css, marker) {
 			t.Fatalf("expected watchlist accordion CSS marker %q", marker)
+		}
+	}
+}
+
+func TestStyleCSSIncludesWatchlistJumpHighlightStyles(t *testing.T) {
+	css := readStaticFile(t, "static/style.css")
+
+	for _, marker := range []string{
+		".wl-entry-row.wl-jump-highlight",
+		".wl-rule-card.wl-jump-highlight",
+		".focus-jump-action",
+		"@keyframes wl-jump-flash",
+	} {
+		if !strings.Contains(css, marker) {
+			t.Fatalf("expected watchlist jump highlight marker %q", marker)
 		}
 	}
 }

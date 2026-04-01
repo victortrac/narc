@@ -664,15 +664,10 @@ func (d *Daemon) applyWatchlist(wl watchlist.Watchlist) error {
 		}
 	}
 
+	// Only resource-centric network entries should seed the global watch caches.
+	// Executable-centric network rules are enforced via executable policy maps and
+	// should not cause unrelated processes to emit audit-only ALLOWED events.
 	networkWatchResources := append([]string(nil), wl.NetworkDestinations()...)
-	// Also collect network destinations from executable entry rules with type="network"
-	for _, entry := range wl.Executables {
-		for _, r := range entry.Rules {
-			if r.Type == "network" && r.IsEnabled() && !r.IsExpired() && r.Resource != "" {
-				networkWatchResources = append(networkWatchResources, r.Resource)
-			}
-		}
-	}
 	newNetworkWatchHosts := buildNetworkWatchHosts(networkWatchResources)
 	newHostnameWatchCache := resolveHostnameWatchEntries(networkWatchResources)
 	newHostnamePolicyCache := d.resolveHostnamePolicyTemplates(wl)

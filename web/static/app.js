@@ -51,6 +51,7 @@
   var WORKSPACE_MODES = ['policies', 'audit'];
   var RULES_VIEWS = ['watchlist', 'raw'];
   var flashTimer = null;
+  var watchlistJumpTimer = null;
 
   var state = {
     activeMode: 'policies',
@@ -335,18 +336,33 @@
 
   // ── Watchlist rule matching for events ──
 
-  function findMatchingRuleForEvent(event) {
+  function preferredDecisionForEvent(event) {
+    var action = String((event && event.review_action) || '').toLowerCase();
+    if (action === 'allow_future') return 'allow';
+    if (action === 'deny_future') return 'deny';
+
+    var decision = decisionLabel(event && event.decision);
+    if (decision === 'allow' || decision === 'allowed') return 'allow';
+    if (decision === 'deny' || decision === 'denied') return 'deny';
+    return '';
+  }
+
+  function findMatchingWatchTargetForEvent(event) {
+    if (!event) return null;
+
     var exe = eventExecutable(event);
     var res = eventResource(event);
     var sections = [];
+    var entryTarget = null;
+    var candidates = [];
 
     if (res.type === 'file') {
-      sections.push({ entries: state.watchlist.files || [], matchField: 'path', ruleField: 'executable' });
+      sections.push({ section: 'files', entries: state.watchlist.files || [], matchField: 'path', ruleField: 'executable' });
     } else if (res.type === 'network') {
-      sections.push({ entries: state.watchlist.network || [], matchField: 'destination', ruleField: 'executable' });
+      sections.push({ section: 'network', entries: state.watchlist.network || [], matchField: 'destination', ruleField: 'executable' });
     }
     // Also check executable entries
-    sections.push({ entries: state.watchlist.executables || [], matchField: 'path', ruleField: 'resource' });
+    sections.push({ section: 'executables', entries: state.watchlist.executables || [], matchField: 'path', ruleField: 'resource' });
 
     for (var s = 0; s < sections.length; s++) {
       var sec = sections[s];
@@ -366,6 +382,15 @@
         }
 
         if (!keyMatches) continue;
+        if (!entryTarget && entry.id) {
+          entryTarget = {
+            section: sec.section,
+            entryId: entry.id,
+            ruleId: '',
+            entry: entry,
+            rule: null
+          };
+        }
 
         var rules = entry.rules || [];
         for (var r = 0; r < rules.length; r++) {
@@ -381,11 +406,46 @@
             targetMatches = !rule.resource || rule.resource === '*' || rule.resource === res.value;
           }
 
-          if (targetMatches) return rule;
+          if (targetMatches) {
+            candidates.push({
+              section: sec.section,
+              entryId: entry.id || '',
+              ruleId: rule.id || '',
+              entry: entry,
+              rule: rule,
+              sortIndex: candidates.length
+            });
+          }
         }
       }
     }
-    return null;
+
+    if (!candidates.length) return entryTarget;
+
+    var preferredDecision = preferredDecisionForEvent(event);
+    if (preferredDecision) {
+      var filtered = candidates.filter(function (candidate) {
+        return String((candidate.rule && candidate.rule.decision) || '').toLowerCase() === preferredDecision;
+      });
+      if (filtered.length) candidates = filtered;
+    }
+
+    candidates.sort(function (a, b) {
+      var orderA = (a.rule && a.rule.order) || 0;
+      var orderB = (b.rule && b.rule.order) || 0;
+      if (!orderA && !orderB) return a.sortIndex - b.sortIndex;
+      if (!orderA) return 1;
+      if (!orderB) return -1;
+      if (orderA !== orderB) return orderA - orderB;
+      return a.sortIndex - b.sortIndex;
+    });
+
+    return candidates[0];
+  }
+
+  function findMatchingRuleForEvent(event) {
+    var target = findMatchingWatchTargetForEvent(event);
+    return target && target.rule ? target.rule : null;
   }
 
   function mutedAlertForEvent(event) {
@@ -529,6 +589,58 @@
     return '<button type="button" class="event-action-pill event-action-pill-' + tone + '" onclick="event.stopPropagation(); ' + command + '">' + esc(label) + '</button>';
   }
 
+  function renderMatchingWatchTargetButton(event) {
+    var target = findMatchingWatchTargetForEvent(event);
+    if (!target || !target.entryId) return '';
+    var label = target.ruleId ? 'Show Matching Rule in Watchlist' : 'Show Matching Watch in Watchlist';
+    return '<button type="button" class="btn btn-secondary focus-jump-action" onclick="event.stopPropagation(); window.jumpToMatchingRuleForSelectedEvent()">' + esc(label) + '</button>';
+  }
+
+  function clearWatchlistJumpHighlight() {
+    if (watchlistJumpTimer) {
+      window.clearTimeout(watchlistJumpTimer);
+      watchlistJumpTimer = null;
+    }
+    document.querySelectorAll('.wl-jump-highlight').forEach(function (el) {
+      el.classList.remove('wl-jump-highlight');
+    });
+  }
+
+  function resetWatchlistFiltersForJump() {
+    state.searchQuery = '';
+    state.searchFilter = 'all';
+
+    var searchInput = document.getElementById('wl-search');
+    if (searchInput) searchInput.value = '';
+
+    document.querySelectorAll('.wl-filter-pill').forEach(function (pill) {
+      pill.classList.toggle('active', pill.dataset.filter === 'all');
+    });
+  }
+
+  function scrollToMatchingWatchTarget(target) {
+    if (!target || !target.entryId) return;
+
+    clearWatchlistJumpHighlight();
+
+    var selector = '.wl-entry-row[data-entry-id="' + esc(target.entryId) + '"]';
+    if (target.ruleId) {
+      selector = '.wl-rule-card[data-rule-id="' + esc(target.ruleId) + '"]';
+    }
+
+    var el = document.querySelector(selector);
+    if (!el) return;
+
+    el.classList.remove('wl-jump-highlight');
+    void el.offsetWidth;
+    el.classList.add('wl-jump-highlight');
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    watchlistJumpTimer = window.setTimeout(function () {
+      el.classList.remove('wl-jump-highlight');
+      watchlistJumpTimer = null;
+    }, 1800);
+  }
+
   // ── Live Log ──
 
   function hasLiveLogTextSelection() {
@@ -592,7 +704,11 @@
     var actor = formatActor(event);
     var futureState = renderFutureStateBadge(event);
     var controls = renderLiveRowActions(event);
+    var watchTargetControl = renderMatchingWatchTargetButton(event);
     var pid = displayEventPid(event);
+    var focusActions = [];
+    if (controls) focusActions.push(controls);
+    if (watchTargetControl) focusActions.push(watchTargetControl);
     panel.innerHTML =
       '<div class="focus-summary">' +
         '<div class="focus-header">' +
@@ -614,7 +730,7 @@
           (actor ? '<span class="meta-chip">' + esc(actor) + '</span>' : '') +
           (event.tainted ? '<span class="taint-chip">' + esc(event.taint_reason || 'tainted') + '</span>' : '<span class="meta-chip">clean</span>') +
         '</div>' +
-        '<div class="focus-actions">' + controls + '</div>' +
+        '<div class="focus-actions">' + focusActions.join('') + '</div>' +
       '</div>';
   }
 
@@ -1015,7 +1131,7 @@
       }
     }
 
-    var html = '<div class="' + rowClass + '"';
+    var html = '<div class="' + rowClass + '" data-entry-id="' + esc(entryId) + '"';
     if (!pendingDelete) {
       html += ' onclick="window.toggleWatchlistEntry(\'' + esc(entryId) + '\')"';
     }
@@ -1363,6 +1479,33 @@
   window.focusAuditEvent = function (eventId) {
     state.selectedEventId = eventId;
     setActiveMode('policies', true);
+  };
+
+  window.jumpToMatchingRuleForSelectedEvent = function () {
+    var event = selectedEvent();
+    var target = findMatchingWatchTargetForEvent(event);
+    if (!target || !target.entryId) {
+      setWorkspaceFlash('No matching watchlist target found for this event.', 'error');
+      return;
+    }
+
+    resetWatchlistFiltersForJump();
+    state.expandedEntries[target.entryId] = true;
+    setRulesView('watchlist');
+
+    if (state.activeMode !== 'policies') {
+      setActiveMode('policies', false);
+    } else {
+      renderPoliciesWorkspace();
+    }
+
+    if (window.location.hash !== '#policies') {
+      window.location.hash = '#policies';
+    }
+
+    window.requestAnimationFrame(function () {
+      scrollToMatchingWatchTarget(target);
+    });
   };
 
   function withEventAction(eventId, path, successMessage, afterSuccess) {

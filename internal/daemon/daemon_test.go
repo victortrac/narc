@@ -795,6 +795,54 @@ func TestApplyWatchlistProgramsHostnameWatchTemplates(t *testing.T) {
 	}
 }
 
+func TestApplyWatchlistDoesNotPromoteExecutableScopedNetworkRulesToGlobalWatch(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "curl")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(executable): %v", err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	if err := store.Save(watchlist.Watchlist{}); err != nil {
+		t.Fatalf("Save(empty) error: %v", err)
+	}
+	entry, err := store.AddEntry("executables", watchlist.WatchlistEntry{Path: executablePath})
+	if err != nil {
+		t.Fatalf("AddEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("executables", entry.ID, watchlist.Rule{
+		Resource: "github.com:443",
+		Type:     "network",
+		Decision: "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:       store,
+		loader:      loader,
+		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.113.3")}}},
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+
+	if len(loader.hostnameWatchTemplates) != 0 {
+		t.Fatalf("expected 0 global hostname watch templates, got %d", len(loader.hostnameWatchTemplates))
+	}
+	if ports := d.networkWatchHosts["github.com"]; len(ports) != 0 {
+		t.Fatalf("expected no global watch ports for github.com, got %v", ports)
+	}
+	if len(loader.hostnamePolicyTemplates) != 1 {
+		t.Fatalf("expected 1 executable hostname policy template, got %d", len(loader.hostnamePolicyTemplates))
+	}
+}
+
 func TestApplyWatchlistProgramsHostnamePolicyTemplateForExactExecutableRule(t *testing.T) {
 	dir := t.TempDir()
 	executablePath := filepath.Join(dir, "curl")
