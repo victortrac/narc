@@ -46,6 +46,8 @@
   var backendState = 'connecting';
   var unauthorizedMessage = 'NARC rejected this browser session. Open the UI with the current #token=... URL from `narc start` or run `./narc ui`.';
   var MAX_LIVE_ROWS = 200;
+  var PENDING_DELETE_MS = 5000;
+  var PENDING_DELETE_FADE_MS = 400;
   var WORKSPACE_MODES = ['policies', 'audit'];
   var RULES_VIEWS = ['watchlist', 'raw'];
   var flashTimer = null;
@@ -61,6 +63,7 @@
     expandedEntries: {},
     editingRule: null,
     addingEntry: null,
+    pendingDeletes: { entries: {}, rules: {} },
     searchQuery: '',
     searchFilter: 'all',
     settingsLoaded: false
@@ -263,6 +266,47 @@
 
   function formatResource(event) {
     return eventResource(event).value;
+  }
+
+  function formatNetworkAddress(value) {
+    var text = String(value || '').trim();
+    if (!text) return '';
+    if (text.indexOf(':') !== -1 && text.charAt(0) !== '[') {
+      return '[' + text + ']';
+    }
+    return text;
+  }
+
+  function normalizeNetworkAddress(value) {
+    return String(value || '').trim().replace(/^\[|\]$/g, '');
+  }
+
+  function displayEventExecutable(event) {
+    var exe = eventExecutable(event);
+    var pid = Number(event && event.pid);
+    if (!pid) return exe;
+    return exe + ' (PID: ' + String(pid) + ')';
+  }
+
+  function displayEventResource(event) {
+    if (!event) return '';
+    if (event.file_path) return event.file_path;
+
+    var host = String(event.destination_host || '').trim();
+    var ip = String(event.destination_ip || '').trim();
+    var port = String(event.destination_port || '');
+    var hostDisplay = formatNetworkAddress(host);
+    var ipDisplay = formatNetworkAddress(ip);
+
+    if (host && ip && normalizeNetworkAddress(host) !== normalizeNetworkAddress(ip)) {
+      return hostDisplay + ':' + port + ' (IP: ' + ipDisplay + ':' + port + ')';
+    }
+
+    return hostDisplay || ipDisplay ? (hostDisplay || ipDisplay) + ':' + port : '';
+  }
+
+  function displayEventSummary(event) {
+    return displayEventExecutable(event) + ' -> ' + displayEventResource(event);
   }
 
   function eventKey(event) {
@@ -481,6 +525,13 @@
 
   // ── Live Log ──
 
+  function hasLiveLogTextSelection() {
+    var selection = window.getSelection ? window.getSelection() : null;
+    var stream = document.getElementById('events-stream');
+    if (!selection || selection.isCollapsed || !stream || !selection.rangeCount) return false;
+    return stream.contains(selection.getRangeAt(0).commonAncestorContainer);
+  }
+
   function renderLiveLog() {
     var container = document.getElementById('events-stream');
     var eventsToRender = state.allEvents.slice(0, MAX_LIVE_ROWS);
@@ -492,7 +543,6 @@
     }
 
     container.innerHTML = eventsToRender.map(function (event) {
-      var resource = formatResource(event);
       var taint = event.tainted ? (event.provider_tags && event.provider_tags.length ? event.provider_tags.join(', ') : (event.taint_reason || 'tainted')) : 'clean';
       var rowClass = 'live-log-row';
       if (state.selectedEventId === event.id) rowClass += ' selected';
@@ -502,7 +552,7 @@
         '<div class="' + rowClass + '" onclick="window.selectLiveEvent(\'' + esc(event.id || '') + '\')">' +
           '<span>' + esc(event.timestamp ? new Date(event.timestamp).toLocaleTimeString() : '') + '</span>' +
           '<span class="decision ' + decisionClass(event.decision) + '">' + esc(String(event.decision || 'pending').toUpperCase()) + '</span>' +
-          '<span class="log-text" title="' + esc(eventExecutable(event) + ' -> ' + resource) + '">' + esc(eventExecutable(event) + ' -> ' + resource) + '</span>' +
+          '<span class="log-text" title="' + esc(displayEventSummary(event)) + '">' + esc(displayEventSummary(event)) + '</span>' +
           '<span class="log-taint" title="' + esc(taint) + '">' + esc(taint) + '</span>' +
           '<span class="event-actions">' + renderLiveRowActions(event) + '</span>' +
         '</div>'
@@ -548,8 +598,8 @@
         '</div>' +
         '<div class="focus-topline">' +
           '<div>' +
-            '<p class="focus-process">' + esc(eventExecutable(event)) + '</p>' +
-            '<div class="focus-resource">' + esc(formatResource(event)) + '</div>' +
+            '<p class="focus-process">' + esc(displayEventExecutable(event)) + '</p>' +
+            '<div class="focus-resource">' + esc(displayEventResource(event)) + '</div>' +
           '</div>' +
         '</div>' +
         '<div class="focus-meta">' +
@@ -617,6 +667,148 @@
     });
   }
 
+  function cloneData(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  function entryIdentityValue(section, entry) {
+    var meta = SECTION_META[section];
+    if (!meta || !entry) return '';
+    return String(entry[meta.keyField] || '');
+  }
+
+  function entryMatchesCurrentFilter(section, entry) {
+    return filterEntries([entry], section).length > 0;
+  }
+
+  function findEntryRecord(section, entryId) {
+    var entries = state.watchlist[section] || [];
+    for (var i = 0; i < entries.length; i++) {
+      if (entries[i].id === entryId) {
+        return { entry: entries[i], index: i };
+      }
+    }
+    return null;
+  }
+
+  function findEntryByIdentity(section, entryLike) {
+    var entries = state.watchlist[section] || [];
+    var key = entryIdentityValue(section, entryLike);
+    for (var i = 0; i < entries.length; i++) {
+      if (entryIdentityValue(section, entries[i]) === key) {
+        return entries[i];
+      }
+    }
+    return null;
+  }
+
+  function findRuleRecord(ruleId) {
+    var sections = ['files', 'network', 'executables'];
+    for (var s = 0; s < sections.length; s++) {
+      var section = sections[s];
+      var entries = state.watchlist[section] || [];
+      for (var i = 0; i < entries.length; i++) {
+        var rules = entries[i].rules || [];
+        for (var j = 0; j < rules.length; j++) {
+          if (rules[j].id === ruleId) {
+            return {
+              section: section,
+              entry: entries[i],
+              entryId: entries[i].id,
+              entryIndex: i,
+              rule: rules[j],
+              ruleIndex: j
+            };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function buildEntryRequestBody(section, entry) {
+    var meta = SECTION_META[section];
+    var body = {};
+    body[meta.keyField] = entry[meta.keyField] || '';
+    return body;
+  }
+
+  function buildRuleRequestBody(section, rule) {
+    var body = {
+      decision: String(rule.decision || 'allow').toLowerCase(),
+      enabled: rule.enabled !== false
+    };
+
+    if (section === 'executables') {
+      body.resource = rule.resource || '';
+      body.type = rule.type || 'file';
+    } else {
+      body.executable = rule.executable || '';
+    }
+
+    return body;
+  }
+
+  function clearScheduledPendingDelete(pending) {
+    if (!pending) return;
+    if (pending.fadeTimer) {
+      window.clearTimeout(pending.fadeTimer);
+      pending.fadeTimer = null;
+    }
+    if (pending.removeTimer) {
+      window.clearTimeout(pending.removeTimer);
+      pending.removeTimer = null;
+    }
+  }
+
+  function clearPendingEntryDelete(entryId) {
+    var pending = state.pendingDeletes.entries[entryId];
+    if (!pending) return;
+    clearScheduledPendingDelete(pending);
+    delete state.pendingDeletes.entries[entryId];
+  }
+
+  function clearPendingRuleDelete(ruleId) {
+    var pending = state.pendingDeletes.rules[ruleId];
+    if (!pending) return;
+    clearScheduledPendingDelete(pending);
+    delete state.pendingDeletes.rules[ruleId];
+  }
+
+  function clearPendingRuleDeletesForEntry(section, entryId) {
+    var ruleIds = Object.keys(state.pendingDeletes.rules);
+    for (var i = 0; i < ruleIds.length; i++) {
+      var pending = state.pendingDeletes.rules[ruleIds[i]];
+      if (pending && pending.section === section && pending.entryId === entryId) {
+        clearPendingRuleDelete(ruleIds[i]);
+      }
+    }
+  }
+
+  function expirePendingEntryDelete(entryId) {
+    var pending = state.pendingDeletes.entries[entryId];
+    if (!pending) return;
+    clearPendingRuleDeletesForEntry(pending.section, entryId);
+    clearPendingEntryDelete(entryId);
+    delete state.expandedEntries[entryId];
+    renderWatchlistAccordion();
+  }
+
+  function expirePendingRuleDelete(ruleId) {
+    clearPendingRuleDelete(ruleId);
+    renderWatchlistAccordion();
+  }
+
+  function schedulePendingDelete(pending, onExpire) {
+    clearScheduledPendingDelete(pending);
+    pending.isFading = false;
+    pending.fadeTimer = window.setTimeout(function () {
+      pending.isFading = true;
+      renderWatchlistAccordion();
+    }, Math.max(PENDING_DELETE_MS - PENDING_DELETE_FADE_MS, 0));
+    pending.removeTimer = window.setTimeout(onExpire, PENDING_DELETE_MS);
+  }
+
   function countRulesByDecision(rules) {
     var allow = 0, deny = 0;
     for (var i = 0; i < rules.length; i++) {
@@ -650,7 +842,7 @@
     var targetPlaceholder = isExeSection ? '~/.ssh/* or api.openai.com:443' : '/usr/bin/curl or *';
     var targetValue = isExeSection ? (existingRule.resource || '') : (existingRule.executable || '');
     var decisionValue = existingRule.decision || 'allow';
-    var enabledValue = existingRule.enabled !== false && existingRule.enabled !== undefined;
+    var enabledValue = existingRule.enabled !== false;
 
     var html =
       '<div class="wl-rule-editor" id="rule-editor-active">' +
@@ -693,58 +885,150 @@
     return html;
   }
 
-  function renderRulesPanel(section, entry) {
+  function renderRuleCard(section, entryId, rule, index, pendingDelete, entryPendingDelete) {
+    var isExeSection = section === 'executables';
+    var d = String(rule.decision || 'allow').toLowerCase();
+    var target = isExeSection ? (rule.resource || '*') : (rule.executable || '*');
+    var isEnabled = rule.enabled !== false;
+    var isEditing = !pendingDelete && !entryPendingDelete && state.editingRule && state.editingRule.ruleId === rule.id;
+    var cardClass = 'wl-rule-card';
+
+    if (pendingDelete || entryPendingDelete) {
+      cardClass += ' wl-rule-card-pending-delete';
+    }
+    if ((pendingDelete && pendingDelete.isFading) || (entryPendingDelete && entryPendingDelete.isFading)) {
+      cardClass += ' wl-pending-delete-fading';
+    }
+
+    if (isEditing) {
+      return renderRuleEditor(section, entryId, rule);
+    }
+
+    var attrs = ' class="' + cardClass + '" data-decision="' + esc(d) + '"';
+    if (!pendingDelete && !entryPendingDelete) {
+      attrs += ' data-rule-id="' + esc(rule.id) + '" draggable="true"';
+    }
+
+    var html =
+      '<div' + attrs + '>' +
+        '<span class="wl-rule-drag-handle" title="' + esc(pendingDelete || entryPendingDelete ? 'Pending delete' : 'Drag to reorder') + '">&#x2630;</span>' +
+        '<span class="wl-rule-order">' + (index + 1) + '</span>' +
+        '<span class="wl-rule-decision wl-rule-decision-' + esc(d) + '">' + esc(d.toUpperCase()) + '</span>' +
+        '<span class="wl-rule-target" title="' + esc(target) + '">' + esc(target) + '</span>';
+
+    if (isExeSection && rule.type) {
+      html += '<span class="wl-rule-status">' + esc(rule.type) + '</span>';
+    }
+
+    if (!isEnabled) {
+      html += '<span class="wl-rule-status wl-rule-status-disabled">disabled</span>';
+    }
+
+    if (!entryPendingDelete) {
+      html += '<div class="wl-rule-actions">';
+      if (pendingDelete) {
+        html += '<button type="button" class="wl-rule-action-btn wl-rule-action-btn-undo" onclick="event.stopPropagation(); window.undoDeleteWatchlistRule(\'' + esc(rule.id) + '\')">Undo</button>';
+      } else {
+        html += '<button type="button" class="wl-rule-action-btn" onclick="event.stopPropagation(); window.editWatchlistRule(\'' + esc(section) + '\', \'' + esc(entryId) + '\', \'' + esc(rule.id) + '\')">Edit</button>';
+        html += '<button type="button" class="wl-rule-action-btn wl-rule-action-btn-delete" onclick="event.stopPropagation(); window.deleteWatchlistRule(\'' + esc(rule.id) + '\')">Del</button>';
+      }
+      html += '</div>';
+    }
+
+    html += '</div>';
+    return html;
+  }
+
+  function renderRulesPanel(section, entry, entryPendingDelete) {
     var rules = entry.rules || [];
     var entryId = entry.id;
-    var isExeSection = section === 'executables';
     var html = '<div class="wl-rules-panel" data-section="' + esc(section) + '" data-entry-id="' + esc(entryId) + '">';
+    var displayRules = [];
+    var actualRuleIDs = {};
 
-    if (rules.length > 1) {
+    for (var i = 0; i < rules.length; i++) {
+      actualRuleIDs[rules[i].id] = true;
+      displayRules.push({
+        rule: rules[i],
+        sortIndex: i,
+        pendingDelete: entryPendingDelete ? null : (state.pendingDeletes.rules[rules[i].id] || null)
+      });
+    }
+
+    if (!entryPendingDelete) {
+      var pendingRuleIDs = Object.keys(state.pendingDeletes.rules);
+      for (var j = 0; j < pendingRuleIDs.length; j++) {
+        var pendingRule = state.pendingDeletes.rules[pendingRuleIDs[j]];
+        if (!pendingRule || pendingRule.section !== section || pendingRule.entryId !== entryId || actualRuleIDs[pendingRule.ruleId]) {
+          continue;
+        }
+        displayRules.push({
+          rule: pendingRule.snapshot,
+          sortIndex: pendingRule.originalIndex,
+          pendingDelete: pendingRule
+        });
+      }
+    }
+
+    displayRules.sort(function (a, b) {
+      return a.sortIndex - b.sortIndex;
+    });
+
+    if (displayRules.length > 1 && !entryPendingDelete) {
       html += '<div class="wl-order-hint">Later rules override earlier ones when both match. Drag to reorder.</div>';
     }
 
-    for (var i = 0; i < rules.length; i++) {
-      var rule = rules[i];
-      var d = String(rule.decision || 'allow').toLowerCase();
-      var target = isExeSection ? (rule.resource || '*') : (rule.executable || '*');
-      var isEnabled = rule.enabled !== false;
-      var isEditing = state.editingRule && state.editingRule.ruleId === rule.id;
-
-      if (isEditing) {
-        html += renderRuleEditor(section, entryId, rule);
-        continue;
-      }
-
-      html +=
-        '<div class="wl-rule-card" data-decision="' + esc(d) + '" data-rule-id="' + esc(rule.id) + '" draggable="true">' +
-          '<span class="wl-rule-drag-handle" title="Drag to reorder">&#x2630;</span>' +
-          '<span class="wl-rule-order">' + (i + 1) + '</span>' +
-          '<span class="wl-rule-decision wl-rule-decision-' + esc(d) + '">' + esc(d.toUpperCase()) + '</span>' +
-          '<span class="wl-rule-target" title="' + esc(target) + '">' + esc(target) + '</span>';
-
-      if (isExeSection && rule.type) {
-        html += '<span class="wl-rule-status">' + esc(rule.type) + '</span>';
-      }
-
-      if (!isEnabled) {
-        html += '<span class="wl-rule-status wl-rule-status-disabled">disabled</span>';
-      }
-
-      html +=
-          '<div class="wl-rule-actions">' +
-            '<button type="button" class="wl-rule-action-btn" onclick="event.stopPropagation(); window.editWatchlistRule(\'' + esc(section) + '\', \'' + esc(entryId) + '\', \'' + esc(rule.id) + '\')">Edit</button>' +
-            '<button type="button" class="wl-rule-action-btn wl-rule-action-btn-delete" onclick="event.stopPropagation(); window.deleteWatchlistRule(\'' + esc(rule.id) + '\')">Del</button>' +
-          '</div>' +
-        '</div>';
+    for (var k = 0; k < displayRules.length; k++) {
+      html += renderRuleCard(section, entryId, displayRules[k].rule, k, displayRules[k].pendingDelete, entryPendingDelete);
     }
 
-    // Show editor for new rule
-    if (state.editingRule && !state.editingRule.ruleId && state.editingRule.section === section && state.editingRule.entryId === entryId) {
+    if (!entryPendingDelete && state.editingRule && !state.editingRule.ruleId && state.editingRule.section === section && state.editingRule.entryId === entryId) {
       html += renderRuleEditor(section, entryId, null);
     }
 
-    html += '<button type="button" class="wl-add-rule-btn" onclick="event.stopPropagation(); window.addWatchlistRule(\'' + esc(section) + '\', \'' + esc(entryId) + '\')">+ Add Rule</button>';
+    if (!entryPendingDelete) {
+      html += '<button type="button" class="wl-add-rule-btn" onclick="event.stopPropagation(); window.addWatchlistRule(\'' + esc(section) + '\', \'' + esc(entryId) + '\')">+ Add Rule</button>';
+    }
     html += '</div>';
+    return html;
+  }
+
+  function renderWatchlistEntry(section, entry, pendingDelete) {
+    var meta = SECTION_META[section];
+    var entryId = entry.id || '';
+    var entryKey = entryIdentityValue(section, entry);
+    var rules = entry.rules || [];
+    var isExpanded = pendingDelete ? !!pendingDelete.wasExpanded : !!state.expandedEntries[entryId];
+    var rowClass = 'wl-entry-row' + (isExpanded ? ' expanded' : '');
+
+    if (pendingDelete) {
+      rowClass += ' wl-entry-row-pending-delete';
+      if (pendingDelete.isFading) {
+        rowClass += ' wl-pending-delete-fading';
+      }
+    }
+
+    var html = '<div class="' + rowClass + '"';
+    if (!pendingDelete) {
+      html += ' onclick="window.toggleWatchlistEntry(\'' + esc(entryId) + '\')"';
+    }
+    html += '>';
+    html += '<span class="wl-entry-arrow">\u25B6</span>';
+    html += '<span class="wl-entry-path" title="' + esc(entryKey) + '">' + esc(entryKey) + '</span>';
+    html += '<div class="wl-rule-badges">' + renderRuleBadges(rules) + '</div>';
+
+    if (pendingDelete) {
+      html += '<button type="button" class="wl-entry-delete wl-entry-delete-undo" onclick="event.stopPropagation(); window.undoDeleteWatchlistEntry(\'' + esc(entryId) + '\')" title="Restore entry">Undo</button>';
+    } else {
+      html += '<button type="button" class="wl-entry-delete" onclick="event.stopPropagation(); window.deleteWatchlistEntry(\'' + esc(section) + '\', \'' + esc(entryId) + '\')" title="Remove entry">&#x2715;</button>';
+    }
+
+    html += '</div>';
+
+    if (isExpanded) {
+      html += renderRulesPanel(section, entry, pendingDelete || null);
+    }
+
     return html;
   }
 
@@ -757,15 +1041,45 @@
       var section = sectionOrder[s];
       var meta = SECTION_META[section];
       var entries = state.watchlist[section] || [];
-      var filtered = filterEntries(entries, section);
+      var displayEntries = [];
+      var pendingEntryIDs = Object.keys(state.pendingDeletes.entries);
+      var renderedEntryIDs = {};
       var isOpen = true; // sections always open by default
+
+      for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i];
+        if (!entryMatchesCurrentFilter(section, entry)) continue;
+        displayEntries.push({
+          entry: entry,
+          pendingDelete: state.pendingDeletes.entries[entry.id] || null,
+          sortIndex: i
+        });
+        renderedEntryIDs[entry.id] = true;
+      }
+
+      for (var p = 0; p < pendingEntryIDs.length; p++) {
+        var pendingEntry = state.pendingDeletes.entries[pendingEntryIDs[p]];
+        if (!pendingEntry || pendingEntry.section !== section || renderedEntryIDs[pendingEntry.entryId]) {
+          continue;
+        }
+        if (!entryMatchesCurrentFilter(section, pendingEntry.snapshot)) continue;
+        displayEntries.push({
+          entry: pendingEntry.snapshot,
+          pendingDelete: pendingEntry,
+          sortIndex: pendingEntry.originalIndex
+        });
+      }
+
+      displayEntries.sort(function (a, b) {
+        return a.sortIndex - b.sortIndex;
+      });
 
       html += '<div class="wl-section open" data-section="' + esc(section) + '">';
       html += '<div class="wl-section-header" data-section="' + esc(section) + '" onclick="window.toggleWatchlistSection(this)">';
       html += '<span class="wl-section-arrow">\u25B6</span>';
       html += '<span class="wl-section-icon">' + meta.icon + '</span>';
       html += '<span class="wl-section-name">' + esc(meta.label) + '</span>';
-      html += '<span class="wl-section-count">' + filtered.length + '</span>';
+      html += '<span class="wl-section-count">' + displayEntries.length + '</span>';
       html += '<button type="button" class="wl-section-add" onclick="event.stopPropagation(); window.beginAddEntry(\'' + esc(section) + '\')">+ Add</button>';
       html += '</div>';
 
@@ -780,27 +1094,12 @@
           '</div>';
       }
 
-      if (!filtered.length && state.addingEntry !== section) {
+      if (!displayEntries.length && state.addingEntry !== section) {
         html += '<div class="empty-state" style="padding: 14px;">No entries' + (state.searchQuery ? ' matching search' : '') + '</div>';
       }
 
-      for (var e = 0; e < filtered.length; e++) {
-        var entry = filtered[e];
-        var entryKey = entry[meta.keyField] || '';
-        var entryId = entry.id || '';
-        var isExpanded = !!state.expandedEntries[entryId];
-        var rules = entry.rules || [];
-
-        html += '<div class="wl-entry-row' + (isExpanded ? ' expanded' : '') + '" onclick="window.toggleWatchlistEntry(\'' + esc(entryId) + '\')">';
-        html += '<span class="wl-entry-arrow">\u25B6</span>';
-        html += '<span class="wl-entry-path" title="' + esc(entryKey) + '">' + esc(entryKey) + '</span>';
-        html += '<div class="wl-rule-badges">' + renderRuleBadges(rules) + '</div>';
-        html += '<button type="button" class="wl-entry-delete" onclick="event.stopPropagation(); window.deleteWatchlistEntry(\'' + esc(section) + '\', \'' + esc(entryId) + '\')" title="Remove entry">&#x2715;</button>';
-        html += '</div>';
-
-        if (isExpanded) {
-          html += renderRulesPanel(section, entry);
-        }
+      for (var e = 0; e < displayEntries.length; e++) {
+        html += renderWatchlistEntry(section, displayEntries[e].entry, displayEntries[e].pendingDelete);
       }
 
       html += '</div>'; // section-body
@@ -886,9 +1185,9 @@
       return (
         '<tr>' +
           '<td class="col-time">' + esc(event.timestamp ? new Date(event.timestamp).toLocaleString() : '') + '</td>' +
-          '<td class="col-exe" title="' + esc(eventExecutable(event)) + '">' + esc(eventExecutable(event)) + '</td>' +
+          '<td class="col-exe" title="' + esc(displayEventExecutable(event)) + '">' + esc(displayEventExecutable(event)) + '</td>' +
           '<td class="col-user">' + esc(formatActor(event)) + '</td>' +
-          '<td class="col-resource" title="' + esc(formatResource(event)) + '">' + esc(formatResource(event)) + '</td>' +
+          '<td class="col-resource" title="' + esc(displayEventResource(event)) + '">' + esc(displayEventResource(event)) + '</td>' +
           '<td title="' + esc(taint) + '">' + esc(taint) + '</td>' +
           '<td><span class="decision ' + decisionClass(event.decision) + '">' + esc(String(event.decision || 'pending')) + '</span></td>' +
           '<td>' + auditStateLabel(event) + '</td>' +
@@ -1044,6 +1343,7 @@
   // ── Global event handlers ──
 
   window.selectLiveEvent = function (eventId) {
+    if (hasLiveLogTextSelection()) return;
     state.selectedEventId = eventId;
     if (state.activeMode !== 'policies') {
       setActiveMode('policies', true);
@@ -1187,6 +1487,27 @@
   };
 
   window.deleteWatchlistEntry = function (section, entryId) {
+    var entryRecord = findEntryRecord(section, entryId);
+    if (!entryRecord) return;
+
+    if (state.editingRule && state.editingRule.entryId === entryId) {
+      state.editingRule = null;
+    }
+
+    state.pendingDeletes.entries[entryId] = {
+      section: section,
+      entryId: entryId,
+      originalIndex: entryRecord.index,
+      snapshot: cloneData(entryRecord.entry),
+      wasExpanded: !!state.expandedEntries[entryId],
+      restoring: false,
+      isFading: false
+    };
+    schedulePendingDelete(state.pendingDeletes.entries[entryId], function () {
+      expirePendingEntryDelete(entryId);
+    });
+    renderWatchlistAccordion();
+
     fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(entryId), {
       method: 'DELETE',
       headers: authHeaders()
@@ -1194,13 +1515,132 @@
       .then(function (response) {
         if (!handleResponseState(response)) throw new Error('unauthorized');
         if (!response.ok) throw new Error('delete-entry');
-        delete state.expandedEntries[entryId];
-        setWorkspaceFlash('Entry removed.', 'success');
+        setWorkspaceFlash('Entry removed. Undo available for 5 seconds.', 'success');
         return loadSettings();
       })
       .catch(function () {
+        clearPendingEntryDelete(entryId);
+        renderWatchlistAccordion();
         handleRequestFailure();
         setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to remove entry.', 'error');
+      });
+  };
+
+  window.undoDeleteWatchlistEntry = function (entryId) {
+    var pending = state.pendingDeletes.entries[entryId];
+    if (!pending || pending.restoring) return;
+
+    var section = pending.section;
+    var snapshot = cloneData(pending.snapshot);
+    var wasExpanded = !!pending.wasExpanded;
+    var restoredRuleIDs = [];
+    var restoredEntryID = '';
+
+    pending.restoring = true;
+    pending.isFading = false;
+    clearScheduledPendingDelete(pending);
+    renderWatchlistAccordion();
+
+    Promise.resolve()
+      .then(function () {
+        var existing = findEntryByIdentity(section, snapshot);
+        if (existing) {
+          restoredEntryID = existing.id;
+          return existing;
+        }
+
+        return fetch('/api/watchlist/' + encodeURIComponent(section), {
+          method: 'POST',
+          headers: jsonHeaders(),
+          body: JSON.stringify(buildEntryRequestBody(section, snapshot))
+        })
+          .then(function (response) {
+            if (!handleResponseState(response)) throw new Error('unauthorized');
+            if (!response.ok) throw new Error('restore-entry');
+            return response.json();
+          })
+          .then(function (createdEntry) {
+            restoredEntryID = (createdEntry && createdEntry.id) || '';
+            return createdEntry;
+          });
+      })
+      .then(function () {
+        var rules = snapshot.rules || [];
+        var chain = Promise.resolve();
+
+        for (var i = 0; i < rules.length; i++) {
+          (function (ruleSnapshot) {
+            chain = chain.then(function () {
+              var body = buildRuleRequestBody(section, ruleSnapshot);
+              return fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(restoredEntryID) + '/rules', {
+                method: 'POST',
+                headers: jsonHeaders(),
+                body: JSON.stringify(body)
+              })
+                .then(function (response) {
+                  if (!handleResponseState(response)) throw new Error('unauthorized');
+                  if (!response.ok) throw new Error('restore-entry-rule');
+                  return response.json();
+                })
+                .then(function (createdRule) {
+                  var restoredRuleID = (createdRule && createdRule.id) || '';
+                  if (!restoredRuleID) throw new Error('restore-entry-rule-id');
+                  restoredRuleIDs.push(restoredRuleID);
+                  return fetch('/api/watchlist/rules/' + encodeURIComponent(restoredRuleID), {
+                    method: 'PUT',
+                    headers: jsonHeaders(),
+                    body: JSON.stringify(body)
+                  });
+                })
+                .then(function (response) {
+                  if (!handleResponseState(response)) throw new Error('unauthorized');
+                  if (!response.ok) throw new Error('restore-entry-rule-sync');
+                });
+            });
+          })(cloneData(rules[i]));
+        }
+
+        return chain;
+      })
+      .then(function () {
+        if (restoredRuleIDs.length <= 1) return null;
+        return fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(restoredEntryID) + '/rules/reorder', {
+          method: 'PUT',
+          headers: jsonHeaders(),
+          body: JSON.stringify({ rule_ids: restoredRuleIDs })
+        })
+          .then(function (response) {
+            if (!handleResponseState(response)) throw new Error('unauthorized');
+            if (!response.ok) throw new Error('restore-entry-reorder');
+          });
+      })
+      .then(function () {
+        return loadSettings();
+      })
+      .then(function () {
+        clearPendingRuleDeletesForEntry(section, entryId);
+        clearPendingEntryDelete(entryId);
+        delete state.expandedEntries[entryId];
+        if (wasExpanded) {
+          var restoredEntry = findEntryByIdentity(section, snapshot);
+          if (restoredEntry) {
+            state.expandedEntries[restoredEntry.id] = true;
+          }
+        }
+        renderWatchlistAccordion();
+        setWorkspaceFlash('Entry restored.', 'success');
+      })
+      .catch(function () {
+        pending.restoring = false;
+        schedulePendingDelete(pending, function () {
+          expirePendingEntryDelete(entryId);
+        });
+        loadSettings()
+          .catch(function () {})
+          .then(function () {
+            renderWatchlistAccordion();
+            setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to restore entry.', 'error');
+          });
       });
   };
 
@@ -1211,18 +1651,8 @@
   };
 
   window.editWatchlistRule = function (section, entryId, ruleId) {
-    // Find the rule
-    var entries = state.watchlist[section] || [];
-    var rule = null;
-    for (var i = 0; i < entries.length; i++) {
-      if (entries[i].id === entryId) {
-        var rules = entries[i].rules || [];
-        for (var j = 0; j < rules.length; j++) {
-          if (rules[j].id === ruleId) { rule = rules[j]; break; }
-        }
-        break;
-      }
-    }
+    var ruleRecord = findRuleRecord(ruleId);
+    var rule = ruleRecord ? ruleRecord.rule : null;
 
     state.editingRule = { section: section, entryId: entryId, ruleId: ruleId, rule: rule };
     renderWatchlistAccordion();
@@ -1303,6 +1733,27 @@
   };
 
   window.deleteWatchlistRule = function (ruleId) {
+    var ruleRecord = findRuleRecord(ruleId);
+    if (!ruleRecord) return;
+
+    if (state.editingRule && state.editingRule.ruleId === ruleId) {
+      state.editingRule = null;
+    }
+
+    state.pendingDeletes.rules[ruleId] = {
+      section: ruleRecord.section,
+      entryId: ruleRecord.entryId,
+      ruleId: ruleId,
+      originalIndex: ruleRecord.ruleIndex,
+      snapshot: cloneData(ruleRecord.rule),
+      restoring: false,
+      isFading: false
+    };
+    schedulePendingDelete(state.pendingDeletes.rules[ruleId], function () {
+      expirePendingRuleDelete(ruleId);
+    });
+    renderWatchlistAccordion();
+
     fetch('/api/watchlist/rules/' + encodeURIComponent(ruleId), {
       method: 'DELETE',
       headers: authHeaders()
@@ -1310,12 +1761,100 @@
       .then(function (response) {
         if (!handleResponseState(response)) throw new Error('unauthorized');
         if (!response.ok) throw new Error('delete-rule');
-        setWorkspaceFlash('Rule deleted.', 'success');
+        setWorkspaceFlash('Rule deleted. Undo available for 5 seconds.', 'success');
         return loadSettings();
       })
       .catch(function () {
+        clearPendingRuleDelete(ruleId);
+        renderWatchlistAccordion();
         handleRequestFailure();
         setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to delete rule.', 'error');
+      });
+  };
+
+  window.undoDeleteWatchlistRule = function (ruleId) {
+    var pending = state.pendingDeletes.rules[ruleId];
+    if (!pending || pending.restoring) return;
+
+    var section = pending.section;
+    var entryId = pending.entryId;
+    var body = buildRuleRequestBody(section, pending.snapshot);
+    var restoredRuleID = '';
+
+    pending.restoring = true;
+    pending.isFading = false;
+    clearScheduledPendingDelete(pending);
+    renderWatchlistAccordion();
+
+    fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(entryId) + '/rules', {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify(body)
+    })
+      .then(function (response) {
+        if (!handleResponseState(response)) throw new Error('unauthorized');
+        if (!response.ok) throw new Error('restore-rule');
+        return response.json();
+      })
+      .then(function (createdRule) {
+        restoredRuleID = (createdRule && createdRule.id) || '';
+        if (!restoredRuleID) throw new Error('restore-rule-id');
+        return fetch('/api/watchlist/rules/' + encodeURIComponent(restoredRuleID), {
+          method: 'PUT',
+          headers: jsonHeaders(),
+          body: JSON.stringify(body)
+        });
+      })
+      .then(function (response) {
+        if (!handleResponseState(response)) throw new Error('unauthorized');
+        if (!response.ok) throw new Error('restore-rule-sync');
+        return loadSettings();
+      })
+      .then(function () {
+        var entryRecord = findEntryRecord(section, entryId);
+        if (!entryRecord) throw new Error('restore-rule-entry');
+
+        var ruleIDs = [];
+        var rules = entryRecord.entry.rules || [];
+        for (var i = 0; i < rules.length; i++) {
+          if (rules[i].id !== restoredRuleID) {
+            ruleIDs.push(rules[i].id);
+          }
+        }
+
+        var insertIndex = pending.originalIndex;
+        if (insertIndex < 0) insertIndex = 0;
+        if (insertIndex > ruleIDs.length) insertIndex = ruleIDs.length;
+        ruleIDs.splice(insertIndex, 0, restoredRuleID);
+
+        return fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(entryId) + '/rules/reorder', {
+          method: 'PUT',
+          headers: jsonHeaders(),
+          body: JSON.stringify({ rule_ids: ruleIDs })
+        });
+      })
+      .then(function (response) {
+        if (!response) return null;
+        if (!handleResponseState(response)) throw new Error('unauthorized');
+        if (!response.ok) throw new Error('restore-rule-reorder');
+        return loadSettings();
+      })
+      .then(function () {
+        clearPendingRuleDelete(ruleId);
+        renderWatchlistAccordion();
+        setWorkspaceFlash('Rule restored.', 'success');
+      })
+      .catch(function () {
+        pending.restoring = false;
+        schedulePendingDelete(pending, function () {
+          expirePendingRuleDelete(ruleId);
+        });
+        loadSettings()
+          .catch(function () {})
+          .then(function () {
+            renderWatchlistAccordion();
+            setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to restore rule.', 'error');
+          });
       });
   };
 
