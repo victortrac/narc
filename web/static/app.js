@@ -603,7 +603,7 @@
           '</div>' +
         '</div>' +
         '<div class="focus-meta">' +
-          '<span class="meta-chip">PID ' + esc(event.pid || '') + '</span>' +
+          '<span class="meta-chip">PID ' + esc(event && event.pid !== null && event && event.pid !== undefined && event.pid !== '' ? event.pid : '') + '</span>' +
           (actor ? '<span class="meta-chip">' + esc(actor) + '</span>' : '') +
           (event.tainted ? '<span class="taint-chip">' + esc(event.taint_reason || 'tainted') + '</span>' : '<span class="meta-chip">clean</span>') +
         '</div>' +
