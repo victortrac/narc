@@ -170,6 +170,36 @@ func TestAppJSSupportsWatchlistAccordionAndRawView(t *testing.T) {
 	}
 }
 
+func TestAppJSSupportsPendingDeleteUndoForWatchlistRows(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		"pendingDeletes",
+		"PENDING_DELETE_MS = 5000",
+		"undoDeleteWatchlistEntry",
+		"undoDeleteWatchlistRule",
+		"wl-entry-delete-undo",
+		"wl-rule-action-btn-undo",
+		"wl-entry-row-pending-delete",
+		"wl-rule-card-pending-delete",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for pending delete undo UI", marker)
+		}
+	}
+}
+
+func TestAppJSDefaultsNewRulesToEnabled(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	if !strings.Contains(js, "var enabledValue = existingRule.enabled !== false;") {
+		t.Fatalf("expected new watchlist rules to default enabled state to checked")
+	}
+	if strings.Contains(js, "var enabledValue = existingRule.enabled !== false && existingRule.enabled !== undefined;") {
+		t.Fatalf("expected old unchecked-by-default rule editor logic to be removed")
+	}
+}
+
 func TestAppJSRefreshesRulesDataOnExternalEventUpdates(t *testing.T) {
 	js := readStaticFile(t, "static/app.js")
 
@@ -215,6 +245,42 @@ func TestAppJSHidesRedundantFutureActionForDeniedReviewRows(t *testing.T) {
 	}
 }
 
+func TestAppJSPreservesLiveLogTextSelection(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	if !strings.Contains(js, "window.getSelection") {
+		t.Fatalf("expected live log selection handling in app.js")
+	}
+	pattern := regexp.MustCompile(`window\.selectLiveEvent = function \(eventId\) \{[\s\S]{0,220}hasLiveLogTextSelection\(\)`)
+	if !pattern.MatchString(js) {
+		t.Fatalf("expected selectLiveEvent to skip rerendering while live-log text is selected")
+	}
+}
+
+func TestAppJSDisplaysPIDAndNetworkIPDetails(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		"displayEventExecutable",
+		"displayEventResource",
+		"displayEventSummary",
+		" (PID: ",
+		" (IP: ",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js event display formatting", marker)
+		}
+	}
+}
+
+func TestAppJSRemovesOldLiveLogExecutableResourceInterpolation(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	if strings.Contains(js, "eventExecutable(event) + ' -> ' + resource") {
+		t.Fatalf("expected live log to stop using the old executable/resource display format")
+	}
+}
+
 func TestStyleCSSKeepsHiddenViewsHiddenAndUsesSplitShell(t *testing.T) {
 	css := readStaticFile(t, "static/style.css")
 
@@ -244,6 +310,9 @@ func TestStyleCSSUsesTerminalLikeLiveLogPresentation(t *testing.T) {
 	if !strings.Contains(css, ".event-action-pill") {
 		t.Fatalf("expected compact live row action pill styling")
 	}
+	if !strings.Contains(css, "user-select: text;") {
+		t.Fatalf("expected live log text to remain selectable")
+	}
 }
 
 func TestStyleCSSIncludesWatchlistAccordionStyles(t *testing.T) {
@@ -252,8 +321,13 @@ func TestStyleCSSIncludesWatchlistAccordionStyles(t *testing.T) {
 	for _, marker := range []string{
 		".wl-section-header",
 		".wl-entry-row",
+		".wl-entry-row-pending-delete",
 		".wl-rules-panel",
 		".wl-rule-card",
+		".wl-rule-card-pending-delete",
+		".wl-entry-delete-undo",
+		".wl-rule-action-btn-undo",
+		"text-decoration: line-through",
 		`data-section="files"`,
 		`data-section="network"`,
 		`data-section="executables"`,
