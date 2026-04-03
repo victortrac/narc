@@ -28,7 +28,7 @@ func TestNewServer(t *testing.T) {
 		t.Fatalf("failed to create silence store: %v", err)
 	}
 
-	srv := NewServer(store, silenceStore, processor, "mytoken", 8080, dir, nil, nil, nil, nil)
+	srv := NewServer(store, silenceStore, processor, "mytoken", 8080, dir, nil, nil, nil, nil, nil, nil)
 	if srv == nil {
 		t.Fatal("expected non-nil server")
 	}
@@ -44,7 +44,7 @@ func TestServerHub(t *testing.T) {
 		t.Fatalf("failed to create silence store: %v", err)
 	}
 
-	srv := NewServer(store, silenceStore, processor, "tok", 0, dir, nil, nil, nil, nil)
+	srv := NewServer(store, silenceStore, processor, "tok", 0, dir, nil, nil, nil, nil, nil, nil)
 	hub := srv.Hub()
 	if hub == nil {
 		t.Fatal("expected non-nil hub")

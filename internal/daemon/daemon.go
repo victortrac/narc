@@ -146,6 +146,8 @@ type Daemon struct {
 	networkResyncPending     bool
 	resolvedNetworkPrimed    bool
 	resolvedNetworkRefreshCh chan struct{}
+	enforcementMu            sync.RWMutex
+	enforcementPaused        bool
 }
 
 type networkWatchCacheKey struct {
@@ -396,12 +398,13 @@ func New(opts Options) (*Daemon, error) {
 		executableNetCache:             make(map[executableNetworkPolicyCacheKey]uint8),
 		promptedNetworkProcesses:       make(map[uint32]promptedNetworkProcessState),
 		resolvedNetworkRefreshCh:       make(chan struct{}, 1),
+		enforcementPaused:              cfg.EnforcementPaused,
 	}
 	if d.providerCache != nil {
 		d.providerRefresh = d.providerCache.Refresh
 	}
 
-	d.server = api.NewServer(store, silenceStore, proc, token, cfg.Port, configDir, d.applyRule, d.applyWatchlist, d.taintSnapshot, nil)
+	d.server = api.NewServer(store, silenceStore, proc, token, cfg.Port, configDir, d.applyRule, d.applyWatchlist, d.taintSnapshot, nil, d.EnforcementPaused, d.SetEnforcementPaused)
 	d.notifier = newDesktopNotifier(d.server.AcknowledgeDeniedEvent, d.server.SilenceDeniedEvent, d.server.AllowDeniedEvent, openBrowserURL, func() string {
 		return fmt.Sprintf("http://127.0.0.1:%d#token=%s&route=settings-policies", d.config.Port, d.token)
 	})
@@ -524,6 +527,117 @@ func (d *Daemon) DashboardURL() string {
 // Processor returns the event processor for external consumers (e.g., system tray).
 func (d *Daemon) Processor() *events.Processor {
 	return d.processor
+}
+
+// HasUnackedDenies reports whether any denied events still need review.
+func (d *Daemon) HasUnackedDenies() bool {
+	if d == nil || d.processor == nil {
+		return false
+	}
+	return d.processor.HasUnackedDenies()
+}
+
+// RecentDeniedEvents returns the most recent denied events first.
+func (d *Daemon) RecentDeniedEvents(n int) []events.Event {
+	if d == nil || d.processor == nil {
+		return nil
+	}
+	return d.processor.RecentDeniedEvents(n)
+}
+
+// Subscribe notifies callers when the event log changes.
+func (d *Daemon) Subscribe() <-chan struct{} {
+	if d == nil || d.processor == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return d.processor.Subscribe()
+}
+
+// EnforcementPaused reports whether watchlist rule enforcement is paused.
+func (d *Daemon) EnforcementPaused() bool {
+	if d == nil {
+		return false
+	}
+	d.enforcementMu.RLock()
+	defer d.enforcementMu.RUnlock()
+	return d.enforcementPaused
+}
+
+// SetEnforcementPaused updates the persisted enforcement pause state.
+func (d *Daemon) SetEnforcementPaused(paused bool) error {
+	if d == nil {
+		return nil
+	}
+
+	d.enforcementMu.Lock()
+	d.enforcementPaused = paused
+	d.config.EnforcementPaused = paused
+	cfg := d.config
+	d.enforcementMu.Unlock()
+
+	if d.processor != nil {
+		d.processor.NotifyChanged()
+	}
+
+	if d.configDir == "" {
+		if err := d.refreshEnforcementState(time.Now()); err != nil {
+			return err
+		}
+		if d.server != nil {
+			if err := d.server.BroadcastSettings(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := config.Save(d.configDir, cfg); err != nil {
+		return err
+	}
+	if err := d.refreshEnforcementState(time.Now()); err != nil {
+		return err
+	}
+	if d.server != nil {
+		if err := d.server.BroadcastSettings(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ToggleEnforcementPaused flips the enforcement pause state and returns the new value.
+func (d *Daemon) ToggleEnforcementPaused() (bool, error) {
+	next := !d.EnforcementPaused()
+	if err := d.SetEnforcementPaused(next); err != nil {
+		return !next, err
+	}
+	return next, nil
+}
+
+func (d *Daemon) refreshEnforcementState(when time.Time) error {
+	if d == nil {
+		return nil
+	}
+	if d.store != nil {
+		if err := d.applyWatchlist(d.store.Get()); err != nil {
+			return err
+		}
+		if err := d.refreshResolvedNetworkState(when); err != nil {
+			return err
+		}
+	}
+	if d.EnforcementPaused() {
+		return nil
+	}
+	if d.taintGraph == nil {
+		return nil
+	}
+	for pid, proc := range d.taintGraph.State().LiveProcesses {
+		d.syncExecutableNetworkPolicies(pid, proc.Executable, when)
+		d.syncTaintedProcessNetworkPolicy(pid)
+	}
+	return nil
 }
 
 // loadWatchlist loads the watchlist from the store and applies it to the daemon.
@@ -1017,7 +1131,7 @@ func wildcardExecutableNetworkTargets(resource string) ([]resolvedNetworkTarget,
 }
 
 func (d *Daemon) resolveExecutableNetworkPoliciesFromTargets(wl watchlist.Watchlist, targetsByResource map[string][]resolvedNetworkTarget) map[executableNetworkPolicyCacheKey]uint8 {
-	if d.store == nil {
+	if d.store == nil || d.EnforcementPaused() {
 		return nil
 	}
 
@@ -1174,7 +1288,7 @@ func (d *Daemon) refreshResolvedNetworkState(when time.Time) error {
 // applyRule is called by the API server when a prompt response has been
 // given. It sets the corresponding BPF policy map entry.
 func (d *Daemon) applyRule(r watchlist.Rule, e events.Event) {
-	if d.loader == nil {
+	if d.loader == nil || d.EnforcementPaused() {
 		return
 	}
 
@@ -1362,7 +1476,7 @@ func (d *Daemon) recordCreatedFile(e *events.Event, when time.Time) bool {
 }
 
 func (d *Daemon) syncTaintedProcessNetworkPolicy(pid uint32) {
-	if d.loader == nil || d.taintGraph == nil {
+	if d.loader == nil || d.taintGraph == nil || d.EnforcementPaused() {
 		return
 	}
 
@@ -1444,7 +1558,7 @@ func (d *Daemon) syncExecutableNetworkPoliciesResolved(pid uint32, executable st
 }
 
 func (d *Daemon) syncExecutableNetworkPoliciesMode(pid uint32, executable string, when time.Time, fresh bool) {
-	if d.loader == nil || d.store == nil {
+	if d.loader == nil || d.store == nil || d.EnforcementPaused() {
 		return
 	}
 
@@ -1595,6 +1709,15 @@ func (d *Daemon) resolveNetworkAccessDecision(e *events.Event) string {
 		return "allowed"
 	}
 
+	if d.EnforcementPaused() {
+		for _, resourceValue := range networkDecisionResources(*e) {
+			if d.store.HasNetworkEntry(resourceValue) {
+				return "pending"
+			}
+		}
+		return "allowed"
+	}
+
 	for _, resourceValue := range networkDecisionResources(*e) {
 		rule, ok := d.store.LookupRule(e.Executable, "network", resourceValue)
 		if ok {
@@ -1637,6 +1760,14 @@ func (d *Daemon) resolveFileAccessDecision(e events.Event) events.Event {
 	}
 
 	if d.store == nil {
+		e.Decision = "allowed"
+		return e
+	}
+
+	if d.EnforcementPaused() {
+		if d.store.HasFileEntry(e.FilePath) {
+			return e
+		}
 		e.Decision = "allowed"
 		return e
 	}
@@ -1912,7 +2043,7 @@ func (d *Daemon) readExecEvents(ctx context.Context) {
 }
 
 func (d *Daemon) prepopulateFilePoliciesForExecutable(pidTgid uint64, executable string, wl watchlist.Watchlist) {
-	if d.loader == nil {
+	if d.loader == nil || d.EnforcementPaused() {
 		return
 	}
 
@@ -2921,7 +3052,7 @@ func executableIdentity(path string) (uint32, uint64, bool) {
 }
 
 func (d *Daemon) resolveHostnamePolicyTemplates(wl watchlist.Watchlist) map[hostnamePolicyTemplateCacheKey]uint8 {
-	if d.store == nil {
+	if d.store == nil || d.EnforcementPaused() {
 		return nil
 	}
 

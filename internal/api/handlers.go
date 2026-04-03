@@ -34,6 +34,12 @@ type TaintSnapshotFunc func() taint.State
 // EventUpdatedFunc is called after an event review-state mutation.
 type EventUpdatedFunc func(e events.Event)
 
+// EnforcementPausedFunc returns the current enforcement pause state.
+type EnforcementPausedFunc func() bool
+
+// EnforcementUpdateFunc persists a new enforcement pause state.
+type EnforcementUpdateFunc func(paused bool) error
+
 // Handlers holds the dependencies for all REST endpoint handlers.
 type Handlers struct {
 	store             *watchlist.Store
@@ -44,10 +50,12 @@ type Handlers struct {
 	onWatchlistUpdate WatchlistUpdatedFunc
 	onTaintSnapshot   TaintSnapshotFunc
 	onEventUpdated    EventUpdatedFunc
+	enforcementPaused EnforcementPausedFunc
+	onEnforcement     EnforcementUpdateFunc
 }
 
 // NewHandlers creates a new Handlers with the given dependencies.
-func NewHandlers(store *watchlist.Store, silenceStore *review.Store, processor *events.Processor, configDir string, onRuleApply RuleAppliedFunc, onWatchlistUpdate WatchlistUpdatedFunc, onTaintSnapshot TaintSnapshotFunc, onEventUpdated EventUpdatedFunc) *Handlers {
+func NewHandlers(store *watchlist.Store, silenceStore *review.Store, processor *events.Processor, configDir string, onRuleApply RuleAppliedFunc, onWatchlistUpdate WatchlistUpdatedFunc, onTaintSnapshot TaintSnapshotFunc, onEventUpdated EventUpdatedFunc, enforcementPaused EnforcementPausedFunc, onEnforcement EnforcementUpdateFunc) *Handlers {
 	return &Handlers{
 		store:             store,
 		silenceStore:      silenceStore,
@@ -57,6 +65,8 @@ func NewHandlers(store *watchlist.Store, silenceStore *review.Store, processor *
 		onWatchlistUpdate: onWatchlistUpdate,
 		onTaintSnapshot:   onTaintSnapshot,
 		onEventUpdated:    onEventUpdated,
+		enforcementPaused: enforcementPaused,
+		onEnforcement:     onEnforcement,
 	}
 }
 
@@ -343,19 +353,22 @@ func (h *Handlers) ListSettings(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(struct {
-		Watchlist     watchlist.Watchlist `json:"watchlist"`
-		WatchlistText string             `json:"watchlist_text"`
+		Watchlist         watchlist.Watchlist `json:"watchlist"`
+		WatchlistText     string              `json:"watchlist_text"`
+		EnforcementPaused bool                `json:"enforcement_paused"`
 	}{
-		Watchlist:     wl,
-		WatchlistText: watchlistText,
+		Watchlist:         wl,
+		WatchlistText:     watchlistText,
+		EnforcementPaused: h.enforcementPaused != nil && h.enforcementPaused(),
 	})
 }
 
 // UpdateSettings handles PUT /api/settings and persists the current watchlist.
 func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Watchlist     watchlist.Watchlist `json:"watchlist"`
-		WatchlistText string             `json:"watchlist_text"`
+		Watchlist         watchlist.Watchlist `json:"watchlist"`
+		WatchlistText     string              `json:"watchlist_text"`
+		EnforcementPaused *bool               `json:"enforcement_paused"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
@@ -363,26 +376,39 @@ func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	previous := h.store.Get()
+	modifiedWatchlist := false
 
 	if strings.TrimSpace(body.WatchlistText) != "" {
 		if err := h.store.SaveText(body.WatchlistText); err != nil {
 			http.Error(w, "invalid watchlist YAML: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-	} else {
+		modifiedWatchlist = true
+	} else if len(body.Watchlist.Files) > 0 || len(body.Watchlist.Network) > 0 || len(body.Watchlist.Executables) > 0 {
 		if err := h.store.Save(body.Watchlist); err != nil {
 			http.Error(w, "failed to save watchlist: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		modifiedWatchlist = true
 	}
 
 	next := h.store.Get()
 
-	if h.onWatchlistUpdate != nil {
+	if modifiedWatchlist && h.onWatchlistUpdate != nil {
 		if err := h.onWatchlistUpdate(next); err != nil {
 			_ = h.store.Save(previous)
 			_ = h.onWatchlistUpdate(previous)
 			http.Error(w, "failed to reload watchlist: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	if body.EnforcementPaused != nil && h.onEnforcement != nil {
+		if err := h.onEnforcement(*body.EnforcementPaused); err != nil {
+			if modifiedWatchlist {
+				_ = h.store.Save(previous)
+				_ = h.onWatchlistUpdate(previous)
+			}
+			http.Error(w, "failed to update enforcement state: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
@@ -395,11 +421,13 @@ func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(struct {
-		Watchlist     watchlist.Watchlist `json:"watchlist"`
-		WatchlistText string             `json:"watchlist_text"`
+		Watchlist         watchlist.Watchlist `json:"watchlist"`
+		WatchlistText     string              `json:"watchlist_text"`
+		EnforcementPaused bool                `json:"enforcement_paused"`
 	}{
-		Watchlist:     next,
-		WatchlistText: watchlistText,
+		Watchlist:         next,
+		WatchlistText:     watchlistText,
+		EnforcementPaused: h.enforcementPaused != nil && h.enforcementPaused(),
 	})
 }
 

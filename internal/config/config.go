@@ -14,6 +14,7 @@ type Config struct {
 	Port              int      `json:"port"`
 	LogLevel          string   `json:"log_level"`
 	TrustedDNSServers []string `json:"trusted_dns_servers"`
+	EnforcementPaused bool     `json:"enforcement_paused"`
 }
 
 // Default returns a Config with sensible defaults.
@@ -52,6 +53,11 @@ func Load(configDir string) (Config, error) {
 		cfg.TrustedDNSServers = Default().TrustedDNSServers
 	}
 	return cfg, nil
+}
+
+// Save writes configDir/config.json.
+func Save(configDir string, cfg Config) error {
+	return writeJSON(filepath.Join(configDir, "config.json"), cfg)
 }
 
 // WatchlistPath returns the watchlist YAML file path.

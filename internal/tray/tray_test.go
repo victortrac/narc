@@ -104,3 +104,43 @@ func TestTruncatePath(t *testing.T) {
 		})
 	}
 }
+
+func TestEnforcementMenuTitle(t *testing.T) {
+	tests := []struct {
+		name   string
+		paused bool
+		want   string
+	}{
+		{name: "running", paused: false, want: "Pause Enforcement"},
+		{name: "paused", paused: true, want: "Resume Enforcement"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := enforcementMenuTitle(tt.paused); got != tt.want {
+				t.Fatalf("enforcementMenuTitle(%v) = %q, want %q", tt.paused, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTrayIconState(t *testing.T) {
+	tests := []struct {
+		name            string
+		hasUnackedDenies bool
+		paused          bool
+		want            trayIconState
+	}{
+		{name: "alert wins", hasUnackedDenies: true, paused: true, want: trayIconAlert},
+		{name: "paused", paused: true, want: trayIconPaused},
+		{name: "neutral", want: trayIconNeutral},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := currentTrayIconState(tt.hasUnackedDenies, tt.paused); got != tt.want {
+				t.Fatalf("currentTrayIconState(%v, %v) = %v, want %v", tt.hasUnackedDenies, tt.paused, got, tt.want)
+			}
+		})
+	}
+}

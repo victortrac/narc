@@ -23,9 +23,16 @@
           <button type="button" class="mode-tab" data-mode="audit">Audit Search</button>
         </div>
 
-        <div id="ws-status">
-          <span id="ws-dot"></span>
-          <span id="ws-label">Connecting&hellip;</span>
+        <div class="header-statuses">
+          <div id="ws-status">
+            <span id="ws-dot"></span>
+            <span id="ws-label">Connecting&hellip;</span>
+          </div>
+
+          <button type="button" id="enforcement-toggle" class="header-toggle" aria-pressed="false">
+            <span id="enforcement-label">Enforcement</span>
+            <span id="enforcement-state">Active</span>
+          </button>
         </div>
       </div>
     </header>

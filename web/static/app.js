@@ -61,13 +61,16 @@
     mutedAlerts: [],
     watchlist: { files: [], network: [], executables: [] },
     watchlistText: '',
+    watchlistDraft: '',
+    watchlistDirty: false,
     expandedEntries: {},
     editingRule: null,
     addingEntry: null,
     pendingDeletes: { entries: {}, rules: {} },
     searchQuery: '',
     searchFilter: 'all',
-    settingsLoaded: false
+    settingsLoaded: false,
+    enforcementPaused: false
   };
 
   function authHeaders() {
@@ -106,7 +109,11 @@
     var label = document.getElementById('ws-label');
     dot.className = '';
     if (status === 'connected') {
-      dot.classList.add('connected');
+      if (state.enforcementPaused) {
+        dot.classList.add('paused');
+      } else {
+        dot.classList.add('connected');
+      }
       label.textContent = 'Connected';
       return;
     }
@@ -133,6 +140,19 @@
       setBackendBanner('');
     }
     setWSStatus(stateValue);
+  }
+
+  function setEnforcementUI(paused) {
+    var toggle = document.getElementById('enforcement-toggle');
+    var label = document.getElementById('enforcement-state');
+    if (!toggle || !label) return;
+
+    state.enforcementPaused = !!paused;
+    toggle.setAttribute('aria-pressed', state.enforcementPaused ? 'true' : 'false');
+    toggle.setAttribute('data-state', state.enforcementPaused ? 'paused' : 'active');
+    label.textContent = state.enforcementPaused ? 'Paused' : 'Active';
+    toggle.setAttribute('aria-label', state.enforcementPaused ? 'Enforcement: Paused' : 'Enforcement: Active');
+    setWSStatus(backendState);
   }
 
   function handleResponseState(response) {
@@ -1380,8 +1400,10 @@
     state.settingsLoaded = true;
     state.watchlist = data && data.watchlist ? data.watchlist : { files: [], network: [], executables: [] };
     state.watchlistText = (data && data.watchlist_text) || '';
+    setEnforcementUI(!!(data && data.enforcement_paused));
+    if (!state.watchlistDirty) state.watchlistDraft = state.watchlistText;
     var watchlistInput = document.getElementById('watchlist-input');
-    if (watchlistInput) watchlistInput.value = state.watchlistText;
+    if (watchlistInput && !state.watchlistDirty) watchlistInput.value = state.watchlistDraft;
     renderWatchlistAccordion();
     renderLiveLog();
     renderAuditTable();
@@ -1465,6 +1487,28 @@
     status.textContent = message || '';
     status.className = 'settings-status';
     if (tone) status.classList.add('settings-status-' + tone);
+  }
+
+  function toggleEnforcementPaused() {
+    var next = !state.enforcementPaused;
+    fetch('/api/settings', {
+      method: 'PUT',
+      headers: jsonHeaders(),
+      body: JSON.stringify({ enforcement_paused: next })
+    })
+      .then(function (response) {
+        if (!handleResponseState(response)) throw new Error('unauthorized');
+        if (!response.ok) throw new Error('save');
+        return response.json();
+      })
+      .then(function (data) {
+        applySettingsSnapshot(data);
+        setWorkspaceFlash(next ? 'Enforcement paused. Events still log, but rules are not enforced.' : 'Enforcement resumed.', 'success');
+      })
+      .catch(function () {
+        handleRequestFailure();
+        setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized. Reopen NARC with the current token.' : 'Failed to update enforcement state.', 'error');
+      });
   }
 
   // ── Global event handlers ──
@@ -2126,6 +2170,14 @@
 
   // ── Raw watchlist form ──
 
+  var watchlistInput = document.getElementById('watchlist-input');
+  if (watchlistInput) {
+    watchlistInput.addEventListener('input', function () {
+      state.watchlistDraft = watchlistInput.value;
+      state.watchlistDirty = state.watchlistDraft !== state.watchlistText;
+    });
+  }
+
   document.getElementById('watchlist-form').addEventListener('submit', function (evt) {
     evt.preventDefault();
     setWatchlistStatus('Saving watchlist...', 'pending');
@@ -2143,6 +2195,8 @@
       .then(function (data) {
         state.watchlist = data && data.watchlist ? data.watchlist : state.watchlist;
         state.watchlistText = (data && data.watchlist_text) || document.getElementById('watchlist-input').value;
+        state.watchlistDraft = state.watchlistText;
+        state.watchlistDirty = false;
         document.getElementById('watchlist-input').value = state.watchlistText;
         setWatchlistStatus('Watchlist saved and reloaded', 'success');
         setWorkspaceFlash('Watchlist updated.', 'success');
@@ -2155,6 +2209,11 @@
         setWatchlistStatus(backendState === 'unauthorized' ? 'Unauthorized. Reopen NARC with the current token.' : 'Failed to save watchlist', 'error');
       });
   });
+
+  var enforcementToggle = document.getElementById('enforcement-toggle');
+  if (enforcementToggle) {
+    enforcementToggle.addEventListener('click', toggleEnforcementPaused);
+  }
 
   // ── Init ──
 

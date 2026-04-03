@@ -97,6 +97,21 @@ func TestIndexHTMLKeepsHistoricalAuditMode(t *testing.T) {
 	}
 }
 
+func TestIndexHTMLAddsEnforcementToggleBesideConnectionStatus(t *testing.T) {
+	html := readStaticFile(t, "static/index.html")
+
+	for _, marker := range []string{
+		`id="enforcement-toggle"`,
+		`id="enforcement-label"`,
+		`id="enforcement-state"`,
+		`Enforcement`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in header enforcement toggle markup", marker)
+		}
+	}
+}
+
 func TestAppJSUsesFragmentBootstrapTokenAndWorkspaceModes(t *testing.T) {
 	js := readStaticFile(t, "static/app.js")
 
@@ -128,6 +143,40 @@ func TestAppJSPersistsBootstrapTokenAcrossRefresh(t *testing.T) {
 	}
 	if !strings.Contains(js, "removeItem") {
 		t.Fatalf("expected bootstrap token persistence to clear stale session storage when missing")
+	}
+}
+
+func TestAppJSSupportsHeaderEnforcementToggle(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		"enforcement_paused",
+		"setEnforcementUI",
+		"toggleEnforcementPaused",
+		"enforcement-toggle",
+		"Enforcement: Paused",
+		"Enforcement: Active",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for header enforcement toggle", marker)
+		}
+	}
+}
+
+func TestAppJSPausedEnforcementTurnsHeaderIconYellow(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+	css := readStaticFile(t, "static/style.css")
+
+	for _, marker := range []string{
+		"dot.classList.add('paused')",
+		"state.enforcementPaused",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for paused enforcement icon state", marker)
+		}
+	}
+	if !strings.Contains(css, "#ws-dot.paused") {
+		t.Fatalf("expected paused websocket dot styling in style.css")
 	}
 }
 
@@ -209,6 +258,26 @@ func TestAppJSRefreshesRulesDataOnExternalEventUpdates(t *testing.T) {
 	pattern := regexp.MustCompile(`msg\.type === 'event_update'[\s\S]{0,300}refreshRulesData\(\)`)
 	if !pattern.MatchString(js) {
 		t.Fatalf("expected event_update websocket messages to refresh the rules data")
+	}
+}
+
+func TestAppJSPreservesRawWatchlistDraftAcrossBackgroundRefreshes(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		"watchlistDraft",
+		"watchlistDirty",
+		"state.watchlistDraft = watchlistInput.value",
+		"state.watchlistDirty = state.watchlistDraft !== state.watchlistText",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js to preserve unsaved raw watchlist edits", marker)
+		}
+	}
+
+	pattern := regexp.MustCompile(`function applySettingsSnapshot\(data\) \{[\s\S]{0,500}if \(watchlistInput && !state\.watchlistDirty\) watchlistInput\.value = state\.watchlistDraft;`)
+	if !pattern.MatchString(js) {
+		t.Fatalf("expected settings snapshots to avoid overwriting a dirty raw watchlist draft")
 	}
 }
 

@@ -55,6 +55,16 @@ func (p *Processor) Subscribe() <-chan struct{} {
 	return ch
 }
 
+// NotifyChanged signals subscribers that related observable state has changed.
+func (p *Processor) NotifyChanged() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.notifySubscribers()
+}
+
 // notifySubscribers sends a non-blocking signal to all subscriber channels.
 // Must be called while p.mu is held.
 func (p *Processor) notifySubscribers() {

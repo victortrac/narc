@@ -124,7 +124,7 @@ func TestServerBroadcastSettingsSendsWatchlistSnapshot(t *testing.T) {
 		t.Fatalf("NewStore(silences) error: %v", err)
 	}
 
-	srv := NewServer(store, silenceStore, processor, "secret-token", 0, dir, nil, nil, nil, nil)
+	srv := NewServer(store, silenceStore, processor, "secret-token", 0, dir, nil, nil, nil, nil, func() bool { return true }, nil)
 	ts := newIPv4Server(t, srv.Handler())
 	defer ts.Close()
 
@@ -175,6 +175,9 @@ func TestServerBroadcastSettingsSendsWatchlistSnapshot(t *testing.T) {
 	}
 	if text, ok := payload["watchlist_text"].(string); !ok || text == "" {
 		t.Fatalf("broadcast payload missing watchlist_text: %#v", payload)
+	}
+	if paused, ok := payload["enforcement_paused"].(bool); !ok || !paused {
+		t.Fatalf("broadcast payload missing enforcement_paused=true: %#v", payload)
 	}
 }
 

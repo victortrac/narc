@@ -528,6 +528,18 @@ func (s *Store) HasNetworkEntry(destination string) bool {
 	return false
 }
 
+// HasFileEntry reports whether the watchlist contains a file entry matching the path.
+func (s *Store) HasFileEntry(path string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, entry := range s.wl.Files {
+		if globMatchPath(entry.Path, path) {
+			return true
+		}
+	}
+	return false
+}
+
 // LookupRule finds the first matching rule for a given executable accessing a resource.
 // It collects candidates from resource-centric entries (files/network) and
 // executable-centric entries, then returns the highest-priority match (lowest Order).

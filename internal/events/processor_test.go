@@ -451,6 +451,21 @@ func TestProcessorSubscribeNotifiesOnRecordAndReview(t *testing.T) {
 	}
 }
 
+func TestProcessorNotifyChangedSignalsSubscribers(t *testing.T) {
+	eventCh := make(chan Event, 10)
+	p := NewProcessor(eventCh, 5*time.Second, 10000)
+
+	ch := p.Subscribe()
+	p.NotifyChanged()
+
+	select {
+	case <-ch:
+		// expected
+	default:
+		t.Fatal("expected notification after NotifyChanged")
+	}
+}
+
 func TestProcessorRespondedPromptsPruned(t *testing.T) {
 	eventCh := make(chan Event, 10)
 	ttl := 50 * time.Millisecond

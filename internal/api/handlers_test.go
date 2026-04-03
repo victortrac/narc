@@ -18,11 +18,11 @@ import (
 )
 
 func setupTestServer(t *testing.T) *Server {
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	return srv
 }
 
-func setupTestServerWithHooks(t *testing.T, onRuleApply RuleAppliedFunc, onWatchlistUpdate WatchlistUpdatedFunc, onTaintSnapshot TaintSnapshotFunc, onEventUpdate EventUpdatedFunc) (*Server, string) {
+func setupTestServerWithHooks(t *testing.T, onRuleApply RuleAppliedFunc, onWatchlistUpdate WatchlistUpdatedFunc, onTaintSnapshot TaintSnapshotFunc, onEventUpdate EventUpdatedFunc, enforcementPaused EnforcementPausedFunc, onEnforcementUpdate EnforcementUpdateFunc) (*Server, string) {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -39,7 +39,7 @@ func setupTestServerWithHooks(t *testing.T, onRuleApply RuleAppliedFunc, onWatch
 	eventCh := make(chan events.Event, 100)
 	processor := events.NewProcessor(eventCh, time.Minute, 10000)
 
-	return NewServer(store, silenceStore, processor, "test-token", 0, dir, onRuleApply, onWatchlistUpdate, onTaintSnapshot, onEventUpdate), dir
+	return NewServer(store, silenceStore, processor, "test-token", 0, dir, onRuleApply, onWatchlistUpdate, onTaintSnapshot, onEventUpdate, enforcementPaused, onEnforcementUpdate), dir
 }
 
 func authHeader() string {
@@ -184,10 +184,10 @@ func TestAddRuleToEntry(t *testing.T) {
 
 func TestAddWatchlistEntryReloadsWatchlist(t *testing.T) {
 	calls := 0
-	srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
+srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
 		calls++
 		return nil
-	}, nil, nil)
+}, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	entry := watchlist.WatchlistEntry{Path: "/etc/passwd"}
@@ -341,7 +341,7 @@ func TestListTaint(t *testing.T) {
 			},
 		}
 	}
-	srv, _ := setupTestServerWithHooks(t, nil, nil, snapshot, nil)
+srv, _ := setupTestServerWithHooks(t, nil, nil, snapshot, nil, nil, nil)
 	handler := srv.Handler()
 
 	req := httptest.NewRequest(http.MethodGet, "/api/taint", nil)
@@ -467,9 +467,9 @@ func TestRespondToPrompt(t *testing.T) {
 
 func TestServerRespondToPromptDecisionIsIdempotent(t *testing.T) {
 	var applyCalls int
-	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 		applyCalls++
-	}, nil, nil, nil)
+}, nil, nil, nil, nil, nil)
 
 	srv.processor.HandleEvent(events.Event{
 		Executable: "/usr/bin/vim",
@@ -550,7 +550,7 @@ func TestListPromptsEmpty(t *testing.T) {
 // --- Settings tests ---
 
 func TestListSettings(t *testing.T) {
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, func() bool { return true }, nil)
 	handler := srv.Handler()
 
 	req := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
@@ -564,8 +564,9 @@ func TestListSettings(t *testing.T) {
 	}
 
 	var result struct {
-		Watchlist     watchlist.Watchlist `json:"watchlist"`
-		WatchlistText string             `json:"watchlist_text"`
+		Watchlist         watchlist.Watchlist `json:"watchlist"`
+		WatchlistText     string              `json:"watchlist_text"`
+		EnforcementPaused bool                `json:"enforcement_paused"`
 	}
 	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
 		t.Fatalf("decode settings: %v", err)
@@ -578,6 +579,9 @@ func TestListSettings(t *testing.T) {
 	if result.WatchlistText == "" {
 		t.Fatal("expected watchlist_text in settings response")
 	}
+	if !result.EnforcementPaused {
+		t.Fatal("expected enforcement_paused in settings response")
+	}
 }
 
 func TestUpdateSettingsPersistsWatchlistAndReloads(t *testing.T) {
@@ -588,7 +592,7 @@ func TestUpdateSettingsPersistsWatchlistAndReloads(t *testing.T) {
 		applied = wl
 		calls++
 		return nil
-	}, nil, nil)
+	}, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	body := map[string]any{
@@ -618,11 +622,48 @@ func TestUpdateSettingsPersistsWatchlistAndReloads(t *testing.T) {
 	}
 }
 
+func TestUpdateSettingsUpdatesEnforcementPauseWithoutReplacingWatchlist(t *testing.T) {
+	var paused bool
+	var calls int
+
+	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, func() bool { return paused }, func(next bool) error {
+		paused = next
+		calls++
+		return nil
+	})
+	handler := srv.Handler()
+
+	initial := srv.store.Get()
+	bodyJSON, _ := json.Marshal(map[string]any{
+		"enforcement_paused": true,
+	})
+
+	req := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader(bodyJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if calls != 1 {
+		t.Fatalf("enforcement callback calls = %d, want 1", calls)
+	}
+	if !paused {
+		t.Fatal("expected enforcement to be paused")
+	}
+	if got := srv.store.Get(); len(got.Files) != len(initial.Files) || len(got.Network) != len(initial.Network) || len(got.Executables) != len(initial.Executables) {
+		t.Fatalf("expected watchlist to remain unchanged, got %#v", got)
+	}
+}
+
 func TestRespondToPromptRejectsAllowOnce(t *testing.T) {
 	var appliedRule *watchlist.Rule
-	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 		appliedRule = &r
-	}, nil, nil, nil)
+}, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	// Trigger a prompt
@@ -670,9 +711,9 @@ func TestRespondToPromptRejectsAllowOnce(t *testing.T) {
 
 func TestRespondToNetworkPromptCreatesNetworkRule(t *testing.T) {
 	var appliedRule *watchlist.Rule
-	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 		appliedRule = &r
-	}, nil, nil, nil)
+}, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	srv.processor.HandleEvent(events.Event{
@@ -711,9 +752,9 @@ func TestRespondToNetworkPromptCreatesNetworkRule(t *testing.T) {
 
 func TestRespondToNetworkPromptPrefersDestinationHost(t *testing.T) {
 	var appliedRule *watchlist.Rule
-	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 		appliedRule = &r
-	}, nil, nil, nil)
+}, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	srv.processor.HandleEvent(events.Event{
@@ -755,9 +796,9 @@ func TestRespondToNetworkPromptPrefersDestinationHost(t *testing.T) {
 
 func TestAcknowledgeDeniedEventMarksItReviewed(t *testing.T) {
 	var updated events.Event
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, func(e events.Event) {
+srv, _ := setupTestServerWithHooks(t, nil, nil, nil, func(e events.Event) {
 		updated = e
-	})
+}, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -796,7 +837,7 @@ func TestAcknowledgeDeniedEventMarksItReviewed(t *testing.T) {
 }
 
 func TestSilenceDeniedEventPersistsExactSilenceRule(t *testing.T) {
-	srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -830,7 +871,7 @@ func TestSilenceDeniedEventPersistsExactSilenceRule(t *testing.T) {
 }
 
 func TestListMutedAlertsReturnsPersistedRules(t *testing.T) {
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	first, err := srv.silences.AddExact("/usr/bin/curl", "network", "api.openai.com:443")
@@ -870,7 +911,7 @@ func TestListMutedAlertsReturnsPersistedRules(t *testing.T) {
 }
 
 func TestDeleteMutedAlertRemovesRule(t *testing.T) {
-	srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	rule, err := srv.silences.AddExact("/usr/bin/curl", "network", "api.openai.com:443")
@@ -898,9 +939,9 @@ func TestDeleteMutedAlertRemovesRule(t *testing.T) {
 
 func TestAllowDeniedEventCreatesAllowRuleAndMarksReviewed(t *testing.T) {
 	var appliedRule *watchlist.Rule
-	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 		appliedRule = &r
-	}, nil, nil, nil)
+}, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -944,7 +985,7 @@ func TestAllowDeniedEventCreatesAllowRuleAndMarksReviewed(t *testing.T) {
 }
 
 func TestAllowEventCreatesAllowRuleForNonDeniedEvent(t *testing.T) {
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -997,7 +1038,7 @@ func TestAllowEventCreatesAllowRuleForNonDeniedEvent(t *testing.T) {
 }
 
 func TestSilenceEventPersistsExactSilenceRuleForNonDeniedEvent(t *testing.T) {
-	srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -1040,7 +1081,7 @@ func TestSilenceEventPersistsExactSilenceRuleForNonDeniedEvent(t *testing.T) {
 }
 
 func TestApproveDeniedNetworkEventCreatesAllowRule(t *testing.T) {
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -1085,7 +1126,7 @@ func TestApproveDeniedNetworkEventCreatesAllowRule(t *testing.T) {
 }
 
 func TestApproveDeniedNetworkEventUsesIPWhenHostUnknown(t *testing.T) {
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -1132,10 +1173,10 @@ func TestApproveDeniedNetworkEventUsesIPWhenHostUnknown(t *testing.T) {
 
 func TestApproveDeniedFileEventCreatesAllowRule(t *testing.T) {
 	var appliedWatchlist watchlist.Watchlist
-	srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
+srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
 		appliedWatchlist = wl
 		return nil
-	}, nil, nil)
+}, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -1181,7 +1222,7 @@ func TestApproveDeniedFileEventCreatesAllowRule(t *testing.T) {
 // --- Block future requests tests ---
 
 func TestBlockFutureRequestsCreatesFileDenyRule(t *testing.T) {
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -1218,7 +1259,7 @@ func TestBlockFutureRequestsCreatesFileDenyRule(t *testing.T) {
 }
 
 func TestBlockFutureRequestsMarksDeniedReviewEventReviewed(t *testing.T) {
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -1255,7 +1296,7 @@ func TestBlockFutureRequestsMarksDeniedReviewEventReviewed(t *testing.T) {
 }
 
 func TestBlockFutureRequestsCreatesNetworkDenyRule(t *testing.T) {
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -1296,7 +1337,7 @@ func TestBlockFutureRequestsResolvesExecutableFromCommandWhenMissing(t *testing.
 		t.Skipf("exec.LookPath(cat): %v", err)
 	}
 
-	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil)
+srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	recorded, ok := srv.processor.RecordEvent(events.Event{
@@ -1336,9 +1377,9 @@ func TestRespondToPromptResolvesExecutableFromCommandWhenMissing(t *testing.T) {
 	}
 
 	var appliedRule *watchlist.Rule
-	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 		appliedRule = &r
-	}, nil, nil, nil)
+}, nil, nil, nil, nil, nil)
 	handler := srv.Handler()
 
 	srv.processor.HandleEvent(events.Event{

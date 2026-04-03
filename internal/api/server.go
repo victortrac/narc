@@ -26,12 +26,13 @@ type Server struct {
 }
 
 type settingsSnapshot struct {
-	Watchlist     watchlist.Watchlist `json:"watchlist"`
-	WatchlistText string              `json:"watchlist_text"`
+	Watchlist         watchlist.Watchlist `json:"watchlist"`
+	WatchlistText     string              `json:"watchlist_text"`
+	EnforcementPaused bool                `json:"enforcement_paused"`
 }
 
 // NewServer creates a new Server with the given dependencies.
-func NewServer(store *watchlist.Store, silenceStore *review.Store, processor *events.Processor, token string, port int, configDir string, onRuleApply RuleAppliedFunc, onWatchlistUpdate WatchlistUpdatedFunc, onTaintSnapshot TaintSnapshotFunc, onEventUpdated EventUpdatedFunc) *Server {
+func NewServer(store *watchlist.Store, silenceStore *review.Store, processor *events.Processor, token string, port int, configDir string, onRuleApply RuleAppliedFunc, onWatchlistUpdate WatchlistUpdatedFunc, onTaintSnapshot TaintSnapshotFunc, onEventUpdated EventUpdatedFunc, enforcementPaused EnforcementPausedFunc, onEnforcementUpdate EnforcementUpdateFunc) *Server {
 	hub := NewHub()
 	originalWatchlistUpdate := onWatchlistUpdate
 	onWatchlistUpdate = func(w watchlist.Watchlist) error {
@@ -40,7 +41,7 @@ func NewServer(store *watchlist.Store, silenceStore *review.Store, processor *ev
 				return err
 			}
 		}
-		payload, err := settingsPayload(store)
+		payload, err := settingsPayload(store, enforcementPaused)
 		if err != nil {
 			return err
 		}
@@ -52,7 +53,7 @@ func NewServer(store *watchlist.Store, silenceStore *review.Store, processor *ev
 			hub.BroadcastTyped("event_update", e)
 		}
 	}
-	handlers := NewHandlers(store, silenceStore, processor, configDir, onRuleApply, onWatchlistUpdate, onTaintSnapshot, onEventUpdated)
+	handlers := NewHandlers(store, silenceStore, processor, configDir, onRuleApply, onWatchlistUpdate, onTaintSnapshot, onEventUpdated, enforcementPaused, onEnforcementUpdate)
 
 	return &Server{
 		store:     store,
@@ -65,7 +66,7 @@ func NewServer(store *watchlist.Store, silenceStore *review.Store, processor *ev
 	}
 }
 
-func settingsPayload(store *watchlist.Store) (settingsSnapshot, error) {
+func settingsPayload(store *watchlist.Store, enforcementPaused EnforcementPausedFunc) (settingsSnapshot, error) {
 	if store == nil {
 		return settingsSnapshot{}, nil
 	}
@@ -76,8 +77,9 @@ func settingsPayload(store *watchlist.Store) (settingsSnapshot, error) {
 	}
 
 	return settingsSnapshot{
-		Watchlist:     store.Get(),
-		WatchlistText: watchlistText,
+		Watchlist:         store.Get(),
+		WatchlistText:     watchlistText,
+		EnforcementPaused: enforcementPaused != nil && enforcementPaused(),
 	}, nil
 }
 
@@ -217,7 +219,7 @@ func (s *Server) Hub() *Hub {
 }
 
 func (s *Server) BroadcastSettings() error {
-	payload, err := settingsPayload(s.store)
+	payload, err := settingsPayload(s.store, s.handlers.enforcementPaused)
 	if err != nil {
 		return err
 	}

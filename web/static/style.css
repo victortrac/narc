@@ -120,6 +120,14 @@ h3 {
   justify-content: flex-end;
 }
 
+.header-statuses {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 .mode-tabs {
   display: inline-flex;
   gap: 6px;
@@ -164,6 +172,51 @@ h3 {
   font-size: 12px;
 }
 
+.header-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid rgba(106, 173, 120, 0.28);
+  border-radius: 999px;
+  background: rgba(106, 173, 120, 0.08);
+  color: #d4f0d9;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease, transform 120ms ease;
+}
+
+.header-toggle:hover,
+.header-toggle:focus-visible {
+  border-color: rgba(106, 173, 120, 0.4);
+  background: rgba(106, 173, 120, 0.14);
+  outline: none;
+}
+
+.header-toggle:active {
+  transform: translateY(1px);
+}
+
+#enforcement-label {
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  font-size: 10px;
+}
+
+#enforcement-state {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.header-toggle[data-state="paused"] {
+  border-color: rgba(229, 147, 93, 0.32);
+  background: rgba(229, 147, 93, 0.12);
+  color: #f4c9aa;
+}
+
 #ws-dot {
   width: 8px;
   height: 8px;
@@ -173,6 +226,10 @@ h3 {
 
 #ws-dot.connected {
   background: var(--success);
+}
+
+#ws-dot.paused {
+  background: var(--warning);
 }
 
 #ws-dot.disconnected {

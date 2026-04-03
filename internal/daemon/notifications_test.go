@@ -240,7 +240,7 @@ func TestForwardPromptsSendsPromptToNotifier(t *testing.T) {
 
 	d := &Daemon{
 		processor: processor,
-		server:    api.NewServer(store, silenceStore, processor, "test-token", 8844, dir, nil, nil, nil, nil),
+		server:    api.NewServer(store, silenceStore, processor, "test-token", 8844, dir, nil, nil, nil, nil, nil, nil),
 		notifier:  &fakePromptNotifier{},
 	}
 

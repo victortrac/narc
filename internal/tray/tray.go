@@ -19,11 +19,21 @@ const (
 	maxPathDisplay = 40
 )
 
+type trayIconState int
+
+const (
+	trayIconNeutral trayIconState = iota
+	trayIconPaused
+	trayIconAlert
+)
+
 // EventSource provides the data the tray needs from the daemon.
 type EventSource interface {
 	HasUnackedDenies() bool
 	RecentDeniedEvents(n int) []events.Event
 	Subscribe() <-chan struct{}
+	EnforcementPaused() bool
+	ToggleEnforcementPaused() (bool, error)
 }
 
 // Config holds tray configuration.
@@ -57,6 +67,7 @@ func Run(ctx context.Context, cfg Config, onReady func()) {
 		}
 
 		systray.AddSeparator()
+		mPause := systray.AddMenuItem(enforcementMenuTitle(cfg.Source != nil && cfg.Source.EnforcementPaused()), "Pause or resume NARC rule enforcement")
 		mDashboard := systray.AddMenuItem("Open Dashboard", "Open the NARC web UI")
 		systray.AddSeparator()
 		mQuit := systray.AddMenuItem("Quit", "Stop NARC")
@@ -65,7 +76,7 @@ func Run(ctx context.Context, cfg Config, onReady func()) {
 			onReady()
 		}
 
-		go updateLoop(ctx, cfg, eventItems)
+		go updateLoop(ctx, cfg, eventItems, mPause)
 
 		go func() {
 			for {
@@ -73,6 +84,16 @@ func Run(ctx context.Context, cfg Config, onReady func()) {
 				case <-ctx.Done():
 					systray.Quit()
 					return
+				case <-mPause.ClickedCh:
+					if cfg.Source == nil {
+						continue
+					}
+					paused, err := cfg.Source.ToggleEnforcementPaused()
+					if err != nil {
+						log.Printf("warning: toggling enforcement pause: %v", err)
+						continue
+					}
+					mPause.SetTitle(enforcementMenuTitle(paused))
 				case <-mDashboard.ClickedCh:
 					openURL(cfg.DashboardURL)
 				case <-mQuit.ClickedCh:
@@ -103,33 +124,40 @@ func Run(ctx context.Context, cfg Config, onReady func()) {
 	})
 }
 
-func updateLoop(ctx context.Context, cfg Config, items []*systray.MenuItem) {
+func updateLoop(ctx context.Context, cfg Config, items []*systray.MenuItem, pauseItem *systray.MenuItem) {
 	var changeCh <-chan struct{}
 	if cfg.Source != nil {
 		changeCh = cfg.Source.Subscribe()
 	}
 
 	// Run once immediately, then on each change signal.
-	update(cfg, items)
+	update(cfg, items, pauseItem)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-changeCh:
-			update(cfg, items)
+			update(cfg, items, pauseItem)
 		}
 	}
 }
 
-func update(cfg Config, items []*systray.MenuItem) {
+func update(cfg Config, items []*systray.MenuItem, pauseItem *systray.MenuItem) {
 	if cfg.Source == nil {
 		return
 	}
 
+	if pauseItem != nil {
+		pauseItem.SetTitle(enforcementMenuTitle(cfg.Source.EnforcementPaused()))
+	}
+
 	// Update icon state.
-	if cfg.Source.HasUnackedDenies() {
+	switch currentTrayIconState(cfg.Source.HasUnackedDenies(), cfg.Source.EnforcementPaused()) {
+	case trayIconAlert:
 		systray.SetIcon(iconAlert)
-	} else {
+	case trayIconPaused:
+		systray.SetIcon(iconPaused)
+	default:
 		systray.SetIcon(iconNeutral)
 	}
 
@@ -143,6 +171,23 @@ func update(cfg Config, items []*systray.MenuItem) {
 			item.Hide()
 		}
 	}
+}
+
+func currentTrayIconState(hasUnackedDenies bool, paused bool) trayIconState {
+	if hasUnackedDenies {
+		return trayIconAlert
+	}
+	if paused {
+		return trayIconPaused
+	}
+	return trayIconNeutral
+}
+
+func enforcementMenuTitle(paused bool) string {
+	if paused {
+		return "Resume Enforcement"
+	}
+	return "Pause Enforcement"
 }
 
 func eventSummary(e events.Event) string {

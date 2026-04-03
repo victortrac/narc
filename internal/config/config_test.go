@@ -93,3 +93,30 @@ func TestTaintStatePath(t *testing.T) {
 		t.Fatalf("TaintStatePath() = %q, want %q", got, want)
 	}
 }
+
+func TestLoadPersistsEnforcementPaused(t *testing.T) {
+	dir := t.TempDir()
+
+	custom := Config{
+		Port:              9000,
+		LogLevel:          "debug",
+		TrustedDNSServers: []string{"1.1.1.1:53"},
+		EnforcementPaused: true,
+	}
+	data, err := json.MarshalIndent(custom, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent() error: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0644); err != nil {
+		t.Fatalf("WriteFile(config.json) error: %v", err)
+	}
+
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+
+	if !cfg.EnforcementPaused {
+		t.Fatal("expected Load() to preserve persisted enforcement pause state")
+	}
+}

@@ -41,6 +41,27 @@ func TestNewDaemonCreatesConfig(t *testing.T) {
 	}
 }
 
+func TestSetEnforcementPausedNotifiesSubscribers(t *testing.T) {
+	eventCh := make(chan events.Event, 10)
+	processor := events.NewProcessor(eventCh, 5*time.Second, 10000)
+	d := &Daemon{
+		processor: processor,
+	}
+
+	ch := d.Subscribe()
+
+	if err := d.SetEnforcementPaused(true); err != nil {
+		t.Fatalf("SetEnforcementPaused(true) error: %v", err)
+	}
+
+	select {
+	case <-ch:
+		// expected
+	default:
+		t.Fatal("expected subscriber notification after enforcement state change")
+	}
+}
+
 func TestRefreshProviderCacheRunsInitialRefreshInBackgroundLoop(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -697,6 +718,50 @@ func TestResolveFileAccessDecisionAllowsWatchedFileWithoutPolicy(t *testing.T) {
 	got := d.resolveFileAccessDecision(event)
 	if got.Decision != "allowed" {
 		t.Fatalf("Decision = %q, want %q", got.Decision, "allowed")
+	}
+	if len(loader.filePolicies) != 0 {
+		t.Fatalf("SetPolicy() calls = %d, want 0", len(loader.filePolicies))
+	}
+}
+
+func TestResolveFileAccessDecisionSkipsEnforcementWhenPaused(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, err := store.AddEntry("files", watchlist.WatchlistEntry{Path: "/etc/shadow"})
+	if err != nil {
+		t.Fatalf("AddEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("files", entry.ID, watchlist.Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:             store,
+		loader:            loader,
+		config:            config.Config{EnforcementPaused: true},
+		enforcementPaused: true,
+	}
+
+	event := events.Event{
+		PID:        101,
+		TGID:       202,
+		Dev:        11,
+		Inode:      22,
+		Executable: "/usr/bin/cat",
+		FilePath:   "/etc/shadow",
+		Decision:   "pending",
+	}
+
+	got := d.resolveFileAccessDecision(event)
+	if got.Decision != "pending" {
+		t.Fatalf("Decision = %q, want %q", got.Decision, "pending")
 	}
 	if len(loader.filePolicies) != 0 {
 		t.Fatalf("SetPolicy() calls = %d, want 0", len(loader.filePolicies))
@@ -2237,6 +2302,48 @@ func TestPrepareNetworkEventKeepsWatchedAllowedEventAllowed(t *testing.T) {
 	}
 	if event.Decision != "allowed" {
 		t.Fatalf("Decision = %q, want %q", event.Decision, "allowed")
+	}
+}
+
+func TestPrepareNetworkEventSkipsRuleEnforcementWhenPaused(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, err := store.AddEntry("network", watchlist.WatchlistEntry{Destination: "github.com:443"})
+	if err != nil {
+		t.Fatalf("AddEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: "/usr/bin/curl",
+		Resource:   "github.com:443",
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	d := &Daemon{
+		store:             store,
+		taintGraph:        taint.NewGraph(taint.DefaultClassifier{}),
+		config:            config.Config{EnforcementPaused: true},
+		enforcementPaused: true,
+	}
+	event := events.Event{
+		Type:            events.NetworkConnect,
+		PID:             2763,
+		Executable:      "/usr/bin/curl",
+		DestinationHost: "github.com",
+		DestinationIP:   "140.82.112.3",
+		DestinationPort: 443,
+		Decision:        "pending",
+	}
+
+	if ok := d.prepareNetworkEvent(&event, time.Unix(1710000001, 0).UTC()); !ok {
+		t.Fatal("expected watched network event to still be recorded while enforcement is paused")
+	}
+	if event.Decision != "pending" {
+		t.Fatalf("Decision = %q, want %q", event.Decision, "pending")
 	}
 }
 
