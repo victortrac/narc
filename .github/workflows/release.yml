@@ -18,16 +18,14 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang llvm
+      - name: Build release binary
+        run: go build -o narc ./cmd/narc
 
-      - name: Build
-        run: make build
+      - name: Rename release artifact
+        run: mv narc narc-linux-amd64
 
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          files: narc
+          files: narc-linux-amd64
           generate_release_notes: true
