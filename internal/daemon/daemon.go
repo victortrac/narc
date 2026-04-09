@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -88,8 +89,12 @@ type eventLoader interface {
 	DeleteNetworkWatch(family uint16, ip string, port uint16) error
 	SetHostnameWatch(host string, port uint16) error
 	DeleteHostnameWatch(host string, port uint16) error
+	SetHostnameWatchPorts(host string, ports []uint16) error
+	DeleteHostnameWatchPorts(host string) error
 	SetExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16, decision uint8) error
 	DeleteExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16) error
+	SetExecutableHostnamePortPolicies(dev uint32, inode uint64, host string, entries []bpf.HostPortDecision) error
+	DeleteExecutableHostnamePortPolicies(dev uint32, inode uint64, host string) error
 	AddTaintedProcess(tgid uint32) error
 	RemoveTaintedProcess(tgid uint32) error
 	DeletePoliciesForPID(pidTgid uint64) error
@@ -125,6 +130,7 @@ type Daemon struct {
 	taintGraph                     *taint.Graph
 	providerCache                  *taint.ProviderCache
 	dnsResolver                    taint.NetIPResolver
+	seedResolvers                  []taint.NetIPResolver
 	hostnameLookups                *hostnameLookupCache
 	providerRefresh                func(context.Context) error
 	providerRefreshInterval        time.Duration
@@ -138,7 +144,9 @@ type Daemon struct {
 	networkWatchCache        map[networkWatchCacheKey]struct{}
 	networkWatchHosts        map[string]map[uint16]struct{}
 	hostnameWatchCache       map[hostnameTemplateCacheKey]struct{}
+	hostnameWatchPortsCache  map[string][]uint16
 	hostnamePolicyCache      map[hostnamePolicyTemplateCacheKey]uint8
+	hostnamePortPolicyCache  map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision
 	executableNetCache       map[executableNetworkPolicyCacheKey]uint8
 	promptedNetworkMu        sync.RWMutex
 	promptedNetworkProcesses map[uint32]promptedNetworkProcessState
@@ -148,6 +156,8 @@ type Daemon struct {
 	resolvedNetworkRefreshCh chan struct{}
 	enforcementMu            sync.RWMutex
 	enforcementPaused        bool
+	statusMu                 sync.RWMutex
+	lastEnforcementChange    string
 }
 
 type networkWatchCacheKey struct {
@@ -164,6 +174,12 @@ type hostnameTemplateCacheKey struct {
 type hostnamePolicyTemplateCacheKey struct {
 	host  string
 	port  uint16
+	dev   uint32
+	inode uint64
+}
+
+type hostnamePolicyPortsCacheKey struct {
+	host  string
 	dev   uint32
 	inode uint64
 }
@@ -369,7 +385,7 @@ func New(opts Options) (*Daemon, error) {
 
 	eventCh := make(chan events.Event, 256)
 	proc := events.NewProcessor(eventCh, time.Second, 10000)
-	resolver := taint.NewTrustedResolver(cfg.TrustedDNSServers)
+	providerResolver := taint.NewTrustedResolver(cfg.TrustedDNSServers)
 
 	inodeCache := make(map[inodeCacheKey]string)
 
@@ -384,8 +400,13 @@ func New(opts Options) (*Daemon, error) {
 		processor:                      proc,
 		watcher:                        watchlist.NewManager(userctx.RealHomeDir()),
 		taintGraph:                     taint.NewGraphWithState(taint.DefaultClassifier{}, taintState),
-		providerCache:                  taint.NewProviderCache(resolver, defaultProviderDomains),
-		dnsResolver:                    resolver,
+		providerCache:                  taint.NewProviderCache(providerResolver, defaultProviderDomains),
+		// Watchlist enforcement must resolve through the local system resolver so
+		// preseeded IP rules match what local processes like curl will actually use.
+		dnsResolver:                    net.DefaultResolver,
+		// Proactive hostname expansion can safely union the system resolver with
+		// trusted upstream resolvers to arm more concrete IP rules before first use.
+		seedResolvers:                  []taint.NetIPResolver{net.DefaultResolver, providerResolver},
 		hostnameLookups:                newHostnameLookupCache(5 * time.Minute),
 		providerRefresh:                nil,
 		providerRefreshInterval:        15 * time.Minute,
@@ -395,6 +416,8 @@ func New(opts Options) (*Daemon, error) {
 		inodeCache:                     inodeCache,
 		networkWatchCache:              make(map[networkWatchCacheKey]struct{}),
 		networkWatchHosts:              make(map[string]map[uint16]struct{}),
+		hostnameWatchPortsCache:        make(map[string][]uint16),
+		hostnamePortPolicyCache:        make(map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision),
 		executableNetCache:             make(map[executableNetworkPolicyCacheKey]uint8),
 		promptedNetworkProcesses:       make(map[uint32]promptedNetworkProcessState),
 		resolvedNetworkRefreshCh:       make(chan struct{}, 1),
@@ -555,6 +578,16 @@ func (d *Daemon) Subscribe() <-chan struct{} {
 	return d.processor.Subscribe()
 }
 
+// LastEnforcementChange returns the most recent enforcement state-change message for tray display.
+func (d *Daemon) LastEnforcementChange() string {
+	if d == nil {
+		return ""
+	}
+	d.statusMu.RLock()
+	defer d.statusMu.RUnlock()
+	return d.lastEnforcementChange
+}
+
 // EnforcementPaused reports whether watchlist rule enforcement is paused.
 func (d *Daemon) EnforcementPaused() bool {
 	if d == nil {
@@ -572,18 +605,18 @@ func (d *Daemon) SetEnforcementPaused(paused bool) error {
 	}
 
 	d.enforcementMu.Lock()
+	previous := d.enforcementPaused
 	d.enforcementPaused = paused
 	d.config.EnforcementPaused = paused
 	cfg := d.config
 	d.enforcementMu.Unlock()
 
-	if d.processor != nil {
-		d.processor.NotifyChanged()
-	}
-
 	if d.configDir == "" {
 		if err := d.refreshEnforcementState(time.Now()); err != nil {
 			return err
+		}
+		if previous != paused {
+			d.recordEnforcementChange(paused)
 		}
 		if d.server != nil {
 			if err := d.server.BroadcastSettings(); err != nil {
@@ -598,12 +631,38 @@ func (d *Daemon) SetEnforcementPaused(paused bool) error {
 	if err := d.refreshEnforcementState(time.Now()); err != nil {
 		return err
 	}
+	if previous != paused {
+		d.recordEnforcementChange(paused)
+	}
 	if d.server != nil {
 		if err := d.server.BroadcastSettings(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (d *Daemon) recordEnforcementChange(paused bool) {
+	if d == nil {
+		return
+	}
+
+	message := enforcementChangeMessage(paused)
+	d.statusMu.Lock()
+	d.lastEnforcementChange = message
+	d.statusMu.Unlock()
+
+	d.infof("%s", message)
+	if d.processor != nil {
+		d.processor.NotifyChanged()
+	}
+}
+
+func enforcementChangeMessage(paused bool) string {
+	if paused {
+		return "Enforcement paused"
+	}
+	return "Enforcement resumed"
 }
 
 // ToggleEnforcementPaused flips the enforcement pause state and returns the new value.
@@ -864,11 +923,31 @@ func (d *Daemon) applyWatchlist(wl watchlist.Watchlist) error {
 	// should not cause unrelated processes to emit audit-only ALLOWED events.
 	networkWatchResources := append([]string(nil), wl.NetworkDestinations()...)
 	newNetworkWatchHosts := buildNetworkWatchHosts(networkWatchResources)
+	newHostnameWatchPortsCache := resolveHostnameWatchPortLists(networkWatchResources)
 	newHostnameWatchCache := resolveHostnameWatchEntries(networkWatchResources)
+	newHostnamePortPolicyCache := d.resolveHostnamePortPolicies(wl)
 	newHostnamePolicyCache := d.resolveHostnamePolicyTemplates(wl)
+	oldHostnameWatchPortsCache := d.snapshotHostnameWatchPortsCache()
 	oldHostnameWatchCache := d.snapshotHostnameWatchCache()
+	oldHostnamePortPolicyCache := d.snapshotHostnamePortPolicyCache()
 	oldHostnamePolicyCache := d.snapshotHostnamePolicyCache()
 	if d.loader != nil {
+		for host := range oldHostnameWatchPortsCache {
+			if newPorts, ok := newHostnameWatchPortsCache[host]; ok && equalUint16Slices(oldHostnameWatchPortsCache[host], newPorts) {
+				continue
+			}
+			if err := d.loader.DeleteHostnameWatchPorts(host); err != nil && !isMissingBPFMapKeyError(err) {
+				return fmt.Errorf("removing hostname watch ports for %s: %w", host, err)
+			}
+		}
+		for host, ports := range newHostnameWatchPortsCache {
+			if oldPorts, ok := oldHostnameWatchPortsCache[host]; ok && equalUint16Slices(oldPorts, ports) {
+				continue
+			}
+			if err := d.loader.SetHostnameWatchPorts(host, ports); err != nil {
+				return fmt.Errorf("adding hostname watch ports for %s: %w", host, err)
+			}
+		}
 		for key := range oldHostnameWatchCache {
 			if _, ok := newHostnameWatchCache[key]; ok {
 				continue
@@ -883,6 +962,22 @@ func (d *Daemon) applyWatchlist(wl watchlist.Watchlist) error {
 			}
 			if err := d.loader.SetHostnameWatch(key.host, key.port); err != nil {
 				return fmt.Errorf("adding hostname watch %s: %w", watchlist.FormatNetworkResource(key.host, key.port), err)
+			}
+		}
+		for key, entries := range oldHostnamePortPolicyCache {
+			if newEntries, ok := newHostnamePortPolicyCache[key]; ok && equalHostPortDecisions(entries, newEntries) {
+				continue
+			}
+			if err := d.loader.DeleteExecutableHostnamePortPolicies(key.dev, key.inode, key.host); err != nil && !isMissingBPFMapKeyError(err) {
+				return fmt.Errorf("removing hostname port policy for %s: %w", key.host, err)
+			}
+		}
+		for key, entries := range newHostnamePortPolicyCache {
+			if oldEntries, ok := oldHostnamePortPolicyCache[key]; ok && equalHostPortDecisions(oldEntries, entries) {
+				continue
+			}
+			if err := d.loader.SetExecutableHostnamePortPolicies(key.dev, key.inode, key.host, entries); err != nil {
+				return fmt.Errorf("adding hostname port policy for %s: %w", key.host, err)
 			}
 		}
 		for key, decision := range oldHostnamePolicyCache {
@@ -913,13 +1008,18 @@ func (d *Daemon) applyWatchlist(wl watchlist.Watchlist) error {
 	d.inodeMu.Unlock()
 	d.networkWatchMu.Lock()
 	d.networkWatchHosts = newNetworkWatchHosts
+	d.hostnameWatchPortsCache = newHostnameWatchPortsCache
 	d.hostnameWatchCache = newHostnameWatchCache
+	d.hostnamePortPolicyCache = newHostnamePortPolicyCache
 	d.hostnamePolicyCache = newHostnamePolicyCache
 	d.networkWatchMu.Unlock()
 	d.markPromptedNetworkResyncIfWatchlistChanged(networkWatchlistSig)
 
+	if err := d.refreshResolvedNetworkState(time.Now()); err != nil {
+		return fmt.Errorf("refreshing resolved network state: %w", err)
+	}
+
 	d.debugf("loaded %d sensitive paths from %s", len(entries), config.WatchlistPath(d.configDir))
-	d.triggerResolvedNetworkRefresh()
 
 	return nil
 }
@@ -1062,7 +1162,7 @@ func (d *Daemon) resolveFreshNetworkTargetsByResource(resources []string, when t
 
 		addrs, ok := hostAddrs[host]
 		if !ok {
-			addrs = d.freshResolveHostname(host, when)
+			addrs = d.seedResolveHostname(host, when)
 			hostAddrs[host] = addrs
 		}
 
@@ -1721,16 +1821,19 @@ func (d *Daemon) resolveNetworkAccessDecision(e *events.Event) string {
 	for _, resourceValue := range networkDecisionResources(*e) {
 		rule, ok := d.store.LookupRule(e.Executable, "network", resourceValue)
 		if ok {
+			d.debugf("resolveNetworkAccessDecision matched rule exe=%s resource=%s decision=%s", e.Executable, resourceValue, rule.Decision)
 			return ruleDecisionName(rule.Decision)
 		}
 	}
 
 	for _, resourceValue := range networkDecisionResources(*e) {
 		if d.store.HasNetworkEntry(resourceValue) {
+			d.debugf("resolveNetworkAccessDecision matched watched entry exe=%s resource=%s without rule", e.Executable, resourceValue)
 			return "pending"
 		}
 	}
 
+	d.debugf("resolveNetworkAccessDecision default-allowed exe=%s resources=%v", e.Executable, networkDecisionResources(*e))
 	return "allowed"
 }
 
@@ -2368,6 +2471,9 @@ type resolvedNetworkTarget struct {
 func (d *Daemon) observeHostnameLookup(pid uint32, host string, addrs []netip.Addr, when time.Time) {
 	d.ensureHostnameLookupCache().StoreLookup(pid, host, addrs, when)
 	d.extendNetworkWatchForLookup(host, addrs)
+	if d.EnforcementPaused() {
+		return
+	}
 	d.syncObservedExecutablePolicies(host, addrs)
 	if pid != 0 {
 		d.syncDNSLookupPolicies(pid, host, addrs, when)
@@ -2378,7 +2484,7 @@ func (d *Daemon) observeHostnameLookup(pid uint32, host string, addrs []netip.Ad
 // resolved a watched hostname. This closes the race where the exec event
 // hasn't been processed yet but the process is about to connect.
 func (d *Daemon) syncDNSLookupPolicies(pid uint32, host string, addrs []netip.Addr, when time.Time) {
-	if d.loader == nil || d.store == nil {
+	if d.loader == nil || d.store == nil || d.EnforcementPaused() {
 		return
 	}
 
@@ -2488,12 +2594,86 @@ func (d *Daemon) freshResolveHostname(host string, when time.Time) []netip.Addr 
 	if d.dnsResolver == nil {
 		return nil
 	}
-	addrs, err := d.dnsResolver.LookupNetIP(context.Background(), "ip", host)
-	if err != nil || len(addrs) == 0 {
+
+	const maxResolveAttempts = 4
+	merged := make([]netip.Addr, 0, 4)
+	seen := make(map[netip.Addr]struct{}, 4)
+	for attempt := 0; attempt < maxResolveAttempts; attempt++ {
+		addrs, err := d.dnsResolver.LookupNetIP(context.Background(), "ip", host)
+		if err != nil || len(addrs) == 0 {
+			if len(merged) == 0 {
+				continue
+			}
+			break
+		}
+
+		added := 0
+		for _, addr := range addrs {
+			addr = addr.Unmap()
+			if !addr.IsValid() {
+				continue
+			}
+			if _, ok := seen[addr]; ok {
+				continue
+			}
+			seen[addr] = struct{}{}
+			merged = append(merged, addr)
+			added++
+		}
+		if added == 0 && len(merged) > 0 {
+			break
+		}
+	}
+	if len(merged) == 0 {
 		return nil
 	}
 	cache := d.ensureHostnameLookupCache()
-	cache.StoreLookup(0, host, addrs, when)
+	cache.StoreLookup(0, host, merged, when)
+	return cache.LookupHost(host, when)
+}
+
+func (d *Daemon) seedResolveHostname(host string, when time.Time) []netip.Addr {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil
+	}
+	if parsed, err := netip.ParseAddr(host); err == nil && parsed.IsValid() {
+		return []netip.Addr{parsed.Unmap()}
+	}
+	if len(d.seedResolvers) == 0 {
+		return d.freshResolveHostname(host, when)
+	}
+
+	const seedResolveRounds = 4
+	merged := make([]netip.Addr, 0, 8)
+	seen := make(map[netip.Addr]struct{}, 8)
+	for round := 0; round < seedResolveRounds; round++ {
+		for _, resolver := range d.seedResolvers {
+			if resolver == nil {
+				continue
+			}
+			addrs, err := resolver.LookupNetIP(context.Background(), "ip", host)
+			if err != nil || len(addrs) == 0 {
+				continue
+			}
+			for _, addr := range addrs {
+				addr = addr.Unmap()
+				if !addr.IsValid() {
+					continue
+				}
+				if _, ok := seen[addr]; ok {
+					continue
+				}
+				seen[addr] = struct{}{}
+				merged = append(merged, addr)
+			}
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	cache := d.ensureHostnameLookupCache()
+	cache.StoreLookup(0, host, merged, when)
 	return cache.LookupHost(host, when)
 }
 
@@ -2504,6 +2684,7 @@ func (d *Daemon) annotateNetworkEventHostname(e *events.Event, when time.Time) {
 	host, ok := d.ensureHostnameLookupCache().MatchProcessIP(e.PID, e.DestinationIP, when)
 	if !ok && d.store != nil {
 		if matched := d.matchWatchlistHostnameByIP(e.DestinationIP, e.DestinationPort, when); matched != "" {
+			d.debugf("annotateNetworkEventHostname matched watched host %s for ip=%s port=%d pid=%d via watchlist fallback", matched, e.DestinationIP, e.DestinationPort, e.PID)
 			host = matched
 			ok = true
 			if addr, err := netip.ParseAddr(e.DestinationIP); err == nil && addr.IsValid() {
@@ -2627,7 +2808,7 @@ func (d *Daemon) resolveNetworkPolicyTargetsMode(resource string, when time.Time
 
 	var addrs []netip.Addr
 	if fresh {
-		addrs = d.freshResolveHostname(host, when)
+		addrs = d.seedResolveHostname(host, when)
 	} else {
 		addrs = d.resolveObservedHostname(host, when)
 	}
@@ -2778,6 +2959,28 @@ func (d *Daemon) snapshotHostnamePolicyCache() map[hostnamePolicyTemplateCacheKe
 	out := make(map[hostnamePolicyTemplateCacheKey]uint8, len(d.hostnamePolicyCache))
 	for key, value := range d.hostnamePolicyCache {
 		out[key] = value
+	}
+	return out
+}
+
+func (d *Daemon) snapshotHostnameWatchPortsCache() map[string][]uint16 {
+	d.networkWatchMu.RLock()
+	defer d.networkWatchMu.RUnlock()
+
+	out := make(map[string][]uint16, len(d.hostnameWatchPortsCache))
+	for host, ports := range d.hostnameWatchPortsCache {
+		out[host] = append([]uint16(nil), ports...)
+	}
+	return out
+}
+
+func (d *Daemon) snapshotHostnamePortPolicyCache() map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision {
+	d.networkWatchMu.RLock()
+	defer d.networkWatchMu.RUnlock()
+
+	out := make(map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision, len(d.hostnamePortPolicyCache))
+	for key, entries := range d.hostnamePortPolicyCache {
+		out[key] = append([]bpf.HostPortDecision(nil), entries...)
 	}
 	return out
 }
@@ -2977,6 +3180,55 @@ func buildNetworkWatchHosts(resources []string) map[string]map[uint16]struct{} {
 	return hosts
 }
 
+func equalUint16Slices(a, b []uint16) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalHostPortDecisions(a, b []bpf.HostPortDecision) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveHostnameWatchPortLists(resources []string) map[string][]uint16 {
+	grouped := make(map[string]map[uint16]struct{})
+	for _, resource := range resources {
+		host, port, ok := exactHostnameResource(resource)
+		if !ok {
+			continue
+		}
+		if _, ok := grouped[host]; !ok {
+			grouped[host] = make(map[uint16]struct{})
+		}
+		grouped[host][port] = struct{}{}
+	}
+
+	out := make(map[string][]uint16, len(grouped))
+	for host, ports := range grouped {
+		sortedPorts := make([]uint16, 0, len(ports))
+		for port := range ports {
+			sortedPorts = append(sortedPorts, port)
+		}
+		sort.Slice(sortedPorts, func(i, j int) bool { return sortedPorts[i] < sortedPorts[j] })
+		out[host] = sortedPorts
+	}
+	return out
+}
+
 func resolveHostnameWatchEntries(resources []string) map[hostnameTemplateCacheKey]struct{} {
 	entries := make(map[hostnameTemplateCacheKey]struct{})
 	for _, resource := range resources {
@@ -3019,6 +3271,17 @@ func ruleDecisionValue(decision string) (uint8, bool) {
 	}
 }
 
+func ruleDecisionNameFromValue(decision uint8) string {
+	switch decision {
+	case bpf.DecisionAllow:
+		return "allow"
+	case bpf.DecisionDeny:
+		return "deny"
+	default:
+		return "pending"
+	}
+}
+
 func exactExecutablePath(pattern string) (string, bool) {
 	pattern = strings.TrimSpace(pattern)
 	if pattern == "" || pattern == "*" {
@@ -3051,7 +3314,7 @@ func executableIdentity(path string) (uint32, uint64, bool) {
 	return uint32(stat.Dev), stat.Ino, true
 }
 
-func (d *Daemon) resolveHostnamePolicyTemplates(wl watchlist.Watchlist) map[hostnamePolicyTemplateCacheKey]uint8 {
+func (d *Daemon) resolveHostnamePortPolicies(wl watchlist.Watchlist) map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision {
 	if d.store == nil || d.EnforcementPaused() {
 		return nil
 	}
@@ -3107,7 +3370,19 @@ func (d *Daemon) resolveHostnamePolicyTemplates(wl watchlist.Watchlist) map[host
 		}
 	}
 
-	templates := make(map[hostnamePolicyTemplateCacheKey]uint8)
+	grouped := make(map[hostnamePolicyPortsCacheKey]map[uint16]uint8)
+	addPolicy := func(host string, port uint16, dev uint32, inode uint64, decision uint8) {
+		key := hostnamePolicyPortsCacheKey{
+			host:  host,
+			dev:   dev,
+			inode: inode,
+		}
+		if _, ok := grouped[key]; !ok {
+			grouped[key] = make(map[uint16]uint8)
+		}
+		grouped[key][port] = decision
+	}
+
 	for resource, executables := range candidates {
 		host, port, ok := watchlist.ParseNetworkResource(resource)
 		if !ok {
@@ -3126,12 +3401,7 @@ func (d *Daemon) resolveHostnamePolicyTemplates(wl watchlist.Watchlist) map[host
 			if !ok {
 				continue
 			}
-			templates[hostnamePolicyTemplateCacheKey{
-				host:  host,
-				port:  port,
-				dev:   dev,
-				inode: inode,
-			}] = decision
+			addPolicy(host, port, dev, inode, decision)
 		}
 	}
 
@@ -3148,12 +3418,44 @@ func (d *Daemon) resolveHostnamePolicyTemplates(wl watchlist.Watchlist) map[host
 		if !ok {
 			continue
 		}
-		templates[hostnamePolicyTemplateCacheKey{
-			host: host,
-			port: port,
-		}] = decision
+		addPolicy(host, port, 0, 0, decision)
 	}
 
+	templates := make(map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision, len(grouped))
+	for key, ports := range grouped {
+		entries := make([]bpf.HostPortDecision, 0, len(ports))
+		for port, decision := range ports {
+			entries = append(entries, bpf.HostPortDecision{Port: port, Decision: decision})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Port < entries[j].Port })
+		templates[key] = entries
+	}
+
+	return templates
+}
+
+func (d *Daemon) resolveHostnamePolicyTemplates(wl watchlist.Watchlist) map[hostnamePolicyTemplateCacheKey]uint8 {
+	grouped := d.resolveHostnamePortPolicies(wl)
+	if len(grouped) == 0 {
+		return nil
+	}
+
+	templates := make(map[hostnamePolicyTemplateCacheKey]uint8)
+	for key, entries := range grouped {
+		for _, entry := range entries {
+			templates[hostnamePolicyTemplateCacheKey{
+				host:  key.host,
+				port:  entry.Port,
+				dev:   key.dev,
+				inode: key.inode,
+			}] = entry.Decision
+			if key.dev == 0 && key.inode == 0 {
+				d.debugf("resolved wildcard hostname policy template host=%s port=%d decision=%s", key.host, entry.Port, ruleDecisionNameFromValue(entry.Decision))
+				continue
+			}
+			d.debugf("resolved hostname policy template host=%s port=%d dev=%d inode=%d decision=%s", key.host, entry.Port, key.dev, key.inode, ruleDecisionNameFromValue(entry.Decision))
+		}
+	}
 	return templates
 }
 
@@ -3251,7 +3553,7 @@ func (d *Daemon) resolveExecutableNetworkPolicies(wl watchlist.Watchlist, when t
 }
 
 func (d *Daemon) syncObservedExecutablePolicies(host string, addrs []netip.Addr) {
-	if d.loader == nil || d.store == nil {
+	if d.loader == nil || d.store == nil || d.EnforcementPaused() {
 		return
 	}
 
@@ -3313,6 +3615,7 @@ func (d *Daemon) syncObservedExecutablePolicies(host string, addrs []netip.Addr)
 				log.Printf("warning: setting observed executable network policy for %s: %v", watchlist.FormatNetworkResource(host, entryPort), err)
 				continue
 			}
+			d.debugf("installed observed executable network policy exe=%s host=%s ip=%s port=%d decision=%s", lookupExecutable, host, key.ip, key.port, rule.Decision)
 			added = append(added, key)
 		}
 		if len(added) == 0 {

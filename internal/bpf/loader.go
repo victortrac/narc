@@ -3,6 +3,7 @@ package bpf
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"os"
 	"strings"
@@ -18,7 +19,15 @@ const (
 	DecisionAllow uint8 = 1
 	// DecisionDeny blocks file access.
 	DecisionDeny uint8 = 2
+	// MaxHostnamePortPolicies is the maximum number of ports stored per hostname template.
+	MaxHostnamePortPolicies = 8
 )
+
+// HostPortDecision represents a hostname rule materialized across one or more ports.
+type HostPortDecision struct {
+	Port     uint16
+	Decision uint8
+}
 
 // Loader manages the lifecycle of BPF programs and maps.
 type Loader struct {
@@ -104,6 +113,7 @@ func Load() (*Loader, error) {
 
 	if err := l.attachDNSLookupUprobe(); err != nil {
 		// Best-effort: hostname observation should not block daemon startup.
+		log.Printf("warning: attaching DNS lookup uprobes failed: %v", err)
 		l.dnsLookupLink = nil
 		l.dnsLookupRetLink = nil
 	}
@@ -184,6 +194,14 @@ func hostnameWatchKey(host string, port uint16) (auditHostnameWatchKey, error) {
 	return key, nil
 }
 
+func hostnameWatchPortsKey(host string) (auditHostnameWatchPortsKey, error) {
+	host = normalizeHostname(host)
+	if host == "" {
+		return auditHostnameWatchPortsKey{}, fmt.Errorf("empty hostname")
+	}
+	return auditHostnameWatchPortsKey{HostHash: hashHostname(host)}, nil
+}
+
 func executableHostnamePolicyKey(dev uint32, inode uint64, host string, port uint16) (auditExecutableHostnamePolicyKey, error) {
 	host = normalizeHostname(host)
 	if host == "" {
@@ -194,6 +212,20 @@ func executableHostnamePolicyKey(dev uint32, inode uint64, host string, port uin
 		Dev:      dev,
 		Inode:    inode,
 		Port:     port,
+		HostHash: hashHostname(host),
+	}
+	return key, nil
+}
+
+func executableHostnamePortPoliciesKey(dev uint32, inode uint64, host string) (auditExecutableHostnamePortPoliciesKey, error) {
+	host = normalizeHostname(host)
+	if host == "" {
+		return auditExecutableHostnamePortPoliciesKey{}, fmt.Errorf("empty hostname")
+	}
+
+	key := auditExecutableHostnamePortPoliciesKey{
+		Dev:      dev,
+		Inode:    inode,
 		HostHash: hashHostname(host),
 	}
 	return key, nil
@@ -349,6 +381,31 @@ func (l *Loader) DeleteHostnameWatch(host string, port uint16) error {
 	return l.objs.HostnameWatchlist.Delete(key)
 }
 
+// SetHostnameWatchPorts stores the watched port list for a hostname so service-less DNS lookups can materialize concrete watches.
+func (l *Loader) SetHostnameWatchPorts(host string, ports []uint16) error {
+	if len(ports) > MaxHostnamePortPolicies {
+		return fmt.Errorf("too many hostname watch ports for %s: %d > %d", host, len(ports), MaxHostnamePortPolicies)
+	}
+	key, err := hostnameWatchPortsKey(host)
+	if err != nil {
+		return err
+	}
+	value := auditHostnameWatchPortsValue{
+		Count: uint32(len(ports)),
+	}
+	copy(value.Ports[:], ports)
+	return l.objs.HostnameWatchPorts.Update(key, value, ebpf.UpdateAny)
+}
+
+// DeleteHostnameWatchPorts removes the watched port list for a hostname.
+func (l *Loader) DeleteHostnameWatchPorts(host string) error {
+	key, err := hostnameWatchPortsKey(host)
+	if err != nil {
+		return err
+	}
+	return l.objs.HostnameWatchPorts.Delete(key)
+}
+
 // SetExecutableHostnamePolicy stores a kernel-side hostname policy template keyed by executable identity.
 func (l *Loader) SetExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16, decision uint8) error {
 	key, err := executableHostnamePolicyKey(dev, inode, host, port)
@@ -365,6 +422,34 @@ func (l *Loader) DeleteExecutableHostnamePolicy(dev uint32, inode uint64, host s
 		return err
 	}
 	return l.objs.ExecutableHostnamePolicy.Delete(key)
+}
+
+// SetExecutableHostnamePortPolicies stores the hostname port list for service-less DNS lookups keyed by executable identity.
+func (l *Loader) SetExecutableHostnamePortPolicies(dev uint32, inode uint64, host string, entries []HostPortDecision) error {
+	if len(entries) > MaxHostnamePortPolicies {
+		return fmt.Errorf("too many hostname port policies for %s: %d > %d", host, len(entries), MaxHostnamePortPolicies)
+	}
+	key, err := executableHostnamePortPoliciesKey(dev, inode, host)
+	if err != nil {
+		return err
+	}
+	value := auditExecutableHostnamePortPoliciesValue{
+		Count: uint32(len(entries)),
+	}
+	for i, entry := range entries {
+		value.Entries[i].Port = entry.Port
+		value.Entries[i].Decision = entry.Decision
+	}
+	return l.objs.ExecutableHostnamePortPolicies.Update(key, value, ebpf.UpdateAny)
+}
+
+// DeleteExecutableHostnamePortPolicies removes the hostname port list for service-less DNS lookups.
+func (l *Loader) DeleteExecutableHostnamePortPolicies(dev uint32, inode uint64, host string) error {
+	key, err := executableHostnamePortPoliciesKey(dev, inode, host)
+	if err != nil {
+		return err
+	}
+	return l.objs.ExecutableHostnamePortPolicies.Delete(key)
 }
 
 // EventReader returns a ringbuf reader for file access audit events.

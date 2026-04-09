@@ -18,9 +18,9 @@
       </div>
 
       <div class="header-side">
-        <div class="mode-tabs" aria-label="Workspace modes">
-          <button type="button" class="mode-tab active" data-mode="policies">Watchlist</button>
-          <button type="button" class="mode-tab" data-mode="audit">Audit Search</button>
+        <div class="console-mode-tabs" aria-label="Console emphasis">
+          <button type="button" class="console-mode-tab active" data-console-mode="workspace">Workspace</button>
+          <button type="button" class="console-mode-tab" data-console-mode="monitoring">Monitoring</button>
         </div>
 
         <div class="header-statuses">
@@ -40,24 +40,29 @@
     <div id="backend-status-banner" class="status-banner"></div>
     <div id="workspace-flash" class="workspace-flash" hidden></div>
 
-    <section id="command-center">
+    <section id="command-center" data-console-mode="workspace">
       <section id="workspace-pane">
-        <section id="view-policies" class="workspace-view">
-          <div class="workspace-header">
-            <div>
-              <p class="eyebrow">Workspace</p>
-              <h2>Watchlist</h2>
-              <p class="workspace-copy">Manage watched files, network destinations, executables, and their allow/deny rules.</p>
+        <div class="band-header">
+          <div>
+            <p class="eyebrow">Workspace Band</p>
+            <h2>Watchlist / Inspector</h2>
+          </div>
+          <div class="band-header-actions">
+            <div class="mode-tabs" aria-label="Workspace views">
+              <button type="button" class="mode-tab active" data-mode="policies">Watchlist</button>
+              <button type="button" class="mode-tab" data-mode="audit">Audit Search</button>
             </div>
           </div>
+        </div>
 
+        <section id="view-policies" class="workspace-view">
           <div class="workspace-grid">
             <div class="main-stack">
-              <section class="panel">
+              <section class="panel rules-library-panel">
                 <div class="panel-header rules-library-header">
                   <div>
                     <h3>Rules Library</h3>
-                    <p class="panel-copy">Manage watched resources and enforcement rules from one place.</p>
+                    <p class="panel-copy">Search watched resources, edit rules inline, and keep muted alerts close to the rule surface.</p>
                   </div>
                   <div class="rules-view-tabs" aria-label="Rules library views">
                     <button type="button" class="rules-view-tab active" data-rules-view="watchlist">Watchlist</button>
@@ -83,7 +88,7 @@
                     <div class="panel-header panel-header-compact">
                       <div>
                         <h3>Muted Alert Rules</h3>
-                        <p class="panel-copy">Saved exact-match alert suppressions. Use <span class="mono">Unsilence</span> to restore alerts for future matches. These rules do not allow or deny access.</p>
+                        <p class="panel-copy">Saved exact-match alert suppressions. Use <span class="mono">Unsilence</span> to restore alerts for future matches.</p>
                       </div>
                     </div>
                     <div id="muted-alerts-list">
@@ -113,41 +118,23 @@
             </div>
 
             <div class="side-stack">
-              <section id="policy-focus-panel" class="panel focus-panel">
+              <section id="policy-focus-panel" class="panel focus-panel inspector-panel">
                 <div class="focus-empty">
                   <p class="eyebrow">Selected Event</p>
                   <h3>No Live Event Selected</h3>
-                  <p>Choose a row from the live log to act on that event or start a custom rule from its details.</p>
+                  <p>Click a live row below to open its inspector, draft a rule, or jump to the matching watch target.</p>
                 </div>
-              </section>
-
-              <section id="taint-context-panel" class="panel" hidden>
-                <div class="panel-header panel-header-compact">
-                  <div>
-                    <h3>Why NARC Cared</h3>
-                    <p class="panel-copy">Secondary context for tainted events only.</p>
-                  </div>
-                </div>
-                <div id="taint-context-content" class="empty-state">Select a tainted event to see inherited context.</div>
               </section>
             </div>
           </div>
         </section>
 
         <section id="view-audit" class="workspace-view" hidden>
-          <div class="workspace-header">
-            <div>
-              <p class="eyebrow">Workspace</p>
-              <h2>Audit Search</h2>
-              <p class="workspace-copy">Search and filter historical events for auditing without hiding the live log.</p>
-            </div>
-          </div>
-
-          <section class="panel">
+          <section class="panel audit-panel">
             <div class="panel-header">
               <div>
-                <h3>Historical Events</h3>
-                <p class="panel-copy">Search by process, resource, decision, or taint reason, then focus a row back into policy management.</p>
+                <h3>Historical Search</h3>
+                <p class="panel-copy">Search and filter historical events for auditing without hiding the live monitoring band.</p>
               </div>
               <div class="filter-row">
                 <input type="text" id="audit-search" class="search-input" placeholder="Filter by process, path, host, or reason&hellip;" />
@@ -183,15 +170,25 @@
       </section>
 
       <section id="live-log-pane">
-        <div class="pane-header">
+        <div class="band-header live-log-band-header">
           <div>
-            <p class="eyebrow">Realtime</p>
-            <h2>Live Event Log</h2>
+            <p class="eyebrow">Monitoring Band</p>
+            <h2>Live Event Console</h2>
           </div>
           <div class="pane-meta">
             <span id="live-count" class="badge">0</span>
-            <span class="terminal-hint">Click a row to focus the policy workspace</span>
+            <span class="terminal-hint">Select text to copy. Click a row to inspect it above.</span>
           </div>
+        </div>
+
+        <div class="live-log-toolbar">
+          <input type="text" id="live-search" class="search-input" placeholder="Filter live events by process, path, host, reason, or user&hellip;" />
+          <select id="live-filter-decision" class="filter-select">
+            <option value="">All decisions</option>
+            <option value="allowed">Allowed</option>
+            <option value="denied">Denied</option>
+            <option value="pending">Pending</option>
+          </select>
         </div>
 
         <div class="live-log-header" aria-hidden="true">

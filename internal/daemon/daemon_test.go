@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"log"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -41,6 +42,19 @@ func TestNewDaemonCreatesConfig(t *testing.T) {
 	}
 }
 
+func TestNewDaemonUsesSystemResolverForWatchlistDNS(t *testing.T) {
+	dir := t.TempDir()
+	d, err := New(Options{ConfigDir: dir, NoBPF: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Shutdown()
+
+	if _, ok := d.dnsResolver.(*net.Resolver); !ok {
+		t.Fatalf("dnsResolver type = %T, want *net.Resolver so watchlist DNS matches local system resolution", d.dnsResolver)
+	}
+}
+
 func TestSetEnforcementPausedNotifiesSubscribers(t *testing.T) {
 	eventCh := make(chan events.Event, 10)
 	processor := events.NewProcessor(eventCh, 5*time.Second, 10000)
@@ -59,6 +73,61 @@ func TestSetEnforcementPausedNotifiesSubscribers(t *testing.T) {
 		// expected
 	default:
 		t.Fatal("expected subscriber notification after enforcement state change")
+	}
+
+	if got := d.LastEnforcementChange(); got != "Enforcement paused" {
+		t.Fatalf("LastEnforcementChange() = %q, want %q", got, "Enforcement paused")
+	}
+}
+
+func TestSetEnforcementPausedLogsStateChange(t *testing.T) {
+	prevWriter := log.Writer()
+	prevFlags := log.Flags()
+	prevPrefix := log.Prefix()
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	log.SetPrefix("")
+	defer func() {
+		log.SetOutput(prevWriter)
+		log.SetFlags(prevFlags)
+		log.SetPrefix(prevPrefix)
+	}()
+
+	d := &Daemon{}
+	if err := d.SetEnforcementPaused(true); err != nil {
+		t.Fatalf("SetEnforcementPaused(true) error: %v", err)
+	}
+
+	if got := logs.String(); !strings.Contains(got, "info: Enforcement paused") {
+		t.Fatalf("logs = %q, want info log for paused enforcement", got)
+	}
+}
+
+func TestSetEnforcementPausedDoesNotEmitChangeMessageWhenStateIsUnchanged(t *testing.T) {
+	prevWriter := log.Writer()
+	prevFlags := log.Flags()
+	prevPrefix := log.Prefix()
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	log.SetFlags(0)
+	log.SetPrefix("")
+	defer func() {
+		log.SetOutput(prevWriter)
+		log.SetFlags(prevFlags)
+		log.SetPrefix(prevPrefix)
+	}()
+
+	d := &Daemon{enforcementPaused: true}
+	if err := d.SetEnforcementPaused(true); err != nil {
+		t.Fatalf("SetEnforcementPaused(true) error: %v", err)
+	}
+
+	if got := logs.String(); got != "" {
+		t.Fatalf("logs = %q, want no new log entry when enforcement state is unchanged", got)
+	}
+	if got := d.LastEnforcementChange(); got != "" {
+		t.Fatalf("LastEnforcementChange() = %q, want empty when nothing changed", got)
 	}
 }
 
@@ -511,7 +580,9 @@ type fakeLoader struct {
 	executableNetPolicies   []fakeExecutableNetworkPolicy
 	networkWatchlist        []fakeWatchedNetwork
 	hostnameWatchTemplates  []fakeHostnameWatchTemplate
+	hostnameWatchPorts      []fakeHostnameWatchPorts
 	hostnamePolicyTemplates []fakeHostnamePolicyTemplate
+	hostnamePortPolicies    []fakeHostnamePortPolicyTemplate
 }
 
 type fakeFilePolicy struct {
@@ -549,12 +620,24 @@ type fakeHostnameWatchTemplate struct {
 	port uint16
 }
 
+type fakeHostnameWatchPorts struct {
+	host  string
+	ports []uint16
+}
+
 type fakeHostnamePolicyTemplate struct {
 	dev      uint32
 	inode    uint64
 	host     string
 	port     uint16
 	decision uint8
+}
+
+type fakeHostnamePortPolicyTemplate struct {
+	dev     uint32
+	inode   uint64
+	host    string
+	entries []bpf.HostPortDecision
 }
 
 func (f *fakeLoader) AddSensitiveInode(dev uint32, inode uint64) error {
@@ -661,6 +744,25 @@ func (f *fakeLoader) DeleteHostnameWatch(host string, port uint16) error {
 	f.hostnameWatchTemplates = kept
 	return nil
 }
+func (f *fakeLoader) SetHostnameWatchPorts(host string, ports []uint16) error {
+	copied := append([]uint16(nil), ports...)
+	f.hostnameWatchPorts = append(f.hostnameWatchPorts, fakeHostnameWatchPorts{
+		host:  host,
+		ports: copied,
+	})
+	return nil
+}
+func (f *fakeLoader) DeleteHostnameWatchPorts(host string) error {
+	var kept []fakeHostnameWatchPorts
+	for _, entry := range f.hostnameWatchPorts {
+		if entry.host == host {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	f.hostnameWatchPorts = kept
+	return nil
+}
 func (f *fakeLoader) SetExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16, decision uint8) error {
 	f.hostnamePolicyTemplates = append(f.hostnamePolicyTemplates, fakeHostnamePolicyTemplate{
 		dev:      dev,
@@ -680,6 +782,27 @@ func (f *fakeLoader) DeleteExecutableHostnamePolicy(dev uint32, inode uint64, ho
 		kept = append(kept, entry)
 	}
 	f.hostnamePolicyTemplates = kept
+	return nil
+}
+func (f *fakeLoader) SetExecutableHostnamePortPolicies(dev uint32, inode uint64, host string, entries []bpf.HostPortDecision) error {
+	copied := append([]bpf.HostPortDecision(nil), entries...)
+	f.hostnamePortPolicies = append(f.hostnamePortPolicies, fakeHostnamePortPolicyTemplate{
+		dev:     dev,
+		inode:   inode,
+		host:    host,
+		entries: copied,
+	})
+	return nil
+}
+func (f *fakeLoader) DeleteExecutableHostnamePortPolicies(dev uint32, inode uint64, host string) error {
+	var kept []fakeHostnamePortPolicyTemplate
+	for _, entry := range f.hostnamePortPolicies {
+		if entry.dev == dev && entry.inode == inode && entry.host == host {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	f.hostnamePortPolicies = kept
 	return nil
 }
 func (f *fakeLoader) EventReader() (*ringbuf.Reader, error)       { return nil, nil }
@@ -793,7 +916,7 @@ func TestApplyWatchlistCachesHostnameWatchTargetsWithoutResolvingDNS(t *testing.
 	}
 }
 
-func TestApplyWatchlistCachesStoredNetworkPolicyDestinationsWithoutResolvingDNS(t *testing.T) {
+func TestApplyWatchlistSynchronouslyResolvesStoredNetworkPolicyDestinations(t *testing.T) {
 	dir := t.TempDir()
 	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
 	if err != nil {
@@ -824,11 +947,11 @@ func TestApplyWatchlistCachesStoredNetworkPolicyDestinationsWithoutResolvingDNS(
 		t.Fatalf("applyWatchlist() error: %v", err)
 	}
 
-	if resolver.LookupCount("platform.openai.com") != 0 {
-		t.Fatalf("applyWatchlist() performed %d DNS lookups, want 0", resolver.LookupCount("platform.openai.com"))
+	if resolver.LookupCount("platform.openai.com") != 2 {
+		t.Fatalf("applyWatchlist() performed %d DNS lookups, want 2", resolver.LookupCount("platform.openai.com"))
 	}
-	if len(loader.networkWatchlist) != 0 {
-		t.Fatalf("expected 0 concrete network watchlist entries, got %d", len(loader.networkWatchlist))
+	if len(loader.networkWatchlist) != 1 {
+		t.Fatalf("expected 1 concrete network watchlist entry after synchronous refresh, got %d", len(loader.networkWatchlist))
 	}
 }
 
@@ -858,6 +981,29 @@ func TestApplyWatchlistProgramsHostnameWatchTemplates(t *testing.T) {
 	}
 	if host.String() != "github.com" || uint16(port.Uint()) != 443 {
 		t.Fatalf("unexpected hostname watch template: host=%q port=%d", host.String(), uint16(port.Uint()))
+	}
+}
+
+func TestApplyWatchlistProgramsHostnameWatchPortTemplates(t *testing.T) {
+	loader := &fakeLoader{}
+	d := &Daemon{
+		loader:      loader,
+		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.113.3")}}},
+	}
+
+	if err := d.applyWatchlist(watchlist.Watchlist{Network: []watchlist.WatchlistEntry{{Destination: "github.com:443"}}}); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+
+	if len(loader.hostnameWatchPorts) != 1 {
+		t.Fatalf("expected 1 hostname watch port template, got %d", len(loader.hostnameWatchPorts))
+	}
+	got := loader.hostnameWatchPorts[0]
+	if got.host != "github.com" {
+		t.Fatalf("hostname watch port template host = %q, want %q", got.host, "github.com")
+	}
+	if len(got.ports) != 1 || got.ports[0] != 443 {
+		t.Fatalf("hostname watch port template ports = %v, want [443]", got.ports)
 	}
 }
 
@@ -920,6 +1066,11 @@ func TestApplyWatchlistProgramsHostnamePolicyTemplateForExactExecutableRule(t *t
 	if err != nil {
 		t.Fatalf("NewStore() error: %v", err)
 	}
+	if err := store.Save(watchlist.Watchlist{
+		Network: []watchlist.WatchlistEntry{{Destination: "github.com:443"}},
+	}); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
 	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
 	if err != nil {
 		t.Fatalf("FindOrCreateEntry() error: %v", err)
@@ -980,6 +1131,61 @@ func TestApplyWatchlistProgramsHostnamePolicyTemplateForExactExecutableRule(t *t
 	}
 	if uint8(decision.Uint()) != bpf.DecisionDeny {
 		t.Fatalf("template decision = %d, want %d", uint8(decision.Uint()), bpf.DecisionDeny)
+	}
+}
+
+func TestApplyWatchlistProgramsExecutableHostnamePortPoliciesForExactExecutableRule(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "curl")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(executable): %v", err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	expectedDev := executableKernelDeviceForTest(t, executablePath)
+	stat, err := os.Stat(executablePath)
+	if err != nil {
+		t.Fatalf("Stat(executable): %v", err)
+	}
+	sys, ok := stat.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("expected Stat_t for executable, got %T", stat.Sys())
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:       store,
+		loader:      loader,
+		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.113.3")}}},
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+
+	if len(loader.hostnamePortPolicies) != 1 {
+		t.Fatalf("expected 1 executable hostname port policy template, got %d", len(loader.hostnamePortPolicies))
+	}
+	got := loader.hostnamePortPolicies[0]
+	if got.dev != expectedDev || got.inode != sys.Ino || got.host != "github.com" {
+		t.Fatalf("unexpected executable hostname port policy template: %+v", got)
+	}
+	if len(got.entries) != 1 || got.entries[0].Port != 443 || got.entries[0].Decision != bpf.DecisionDeny {
+		t.Fatalf("unexpected executable hostname port policy entries: %+v", got.entries)
 	}
 }
 
@@ -1288,14 +1494,193 @@ func TestRefreshResolvedNetworkStateDedupesHostnameLookups(t *testing.T) {
 		t.Fatalf("refreshResolvedNetworkState() error: %v", err)
 	}
 
-	if resolver.LookupCount("github.com") != 1 {
-		t.Fatalf("LookupNetIP(github.com) called %d times, want 1", resolver.LookupCount("github.com"))
+	if resolver.LookupCount("github.com") != 4 {
+		t.Fatalf("LookupNetIP(github.com) called %d times, want 4", resolver.LookupCount("github.com"))
 	}
 	if len(loader.networkWatchlist) != 1 {
 		t.Fatalf("expected 1 network watch entry, got %d", len(loader.networkWatchlist))
 	}
 	if len(loader.executableNetPolicies) != 2 {
 		t.Fatalf("expected 2 executable network policies, got %d", len(loader.executableNetPolicies))
+	}
+}
+
+func TestApplyWatchlistSynchronouslySeedsResolvedNetworkPolicies(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "curl")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(%s): %v", executablePath, err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	loader := &fakeLoader{}
+	resolver := &countingNetIPResolver{
+		records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.114.4")}},
+	}
+	d := &Daemon{
+		store:                    store,
+		loader:                   loader,
+		dnsResolver:              resolver,
+		hostnameLookups:          newHostnameLookupCache(5 * time.Minute),
+		networkWatchCache:        make(map[networkWatchCacheKey]struct{}),
+		networkWatchHosts:        make(map[string]map[uint16]struct{}),
+		hostnameWatchCache:       make(map[hostnameTemplateCacheKey]struct{}),
+		hostnamePolicyCache:      make(map[hostnamePolicyTemplateCacheKey]uint8),
+		executableNetCache:       make(map[executableNetworkPolicyCacheKey]uint8),
+		resolvedNetworkRefreshCh: make(chan struct{}, 1),
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+
+	if resolver.LookupCount("github.com") != 2 {
+		t.Fatalf("LookupNetIP(github.com) called %d times, want 2 before applyWatchlist returns", resolver.LookupCount("github.com"))
+	}
+	if len(loader.networkWatchlist) != 1 {
+		t.Fatalf("expected 1 resolved network watch entry before applyWatchlist returns, got %d", len(loader.networkWatchlist))
+	}
+	if len(loader.executableNetPolicies) != 1 {
+		t.Fatalf("expected 1 resolved executable network policy before applyWatchlist returns, got %d", len(loader.executableNetPolicies))
+	}
+}
+
+func TestApplyWatchlistSynchronouslyUnionsRotatingDNSResponses(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "curl")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(%s): %v", executablePath, err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	if err := store.Save(watchlist.Watchlist{
+		Network: []watchlist.WatchlistEntry{{
+			Destination: "github.com:443",
+			Rules: []watchlist.Rule{{
+				Executable: executablePath,
+				Decision:   "deny",
+			}},
+		}},
+	}); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+
+	type rotatingResolver struct{ calls int }
+	var resolver rotatingResolver
+	d := &Daemon{
+		store:  store,
+		loader: &fakeLoader{},
+		dnsResolver: fakeNetIPResolverFunc(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			resolver.calls++
+			switch resolver.calls {
+			case 1:
+				return []netip.Addr{netip.MustParseAddr("140.82.112.3")}, nil
+			case 2:
+				return []netip.Addr{netip.MustParseAddr("140.82.112.4")}, nil
+			case 3:
+				return []netip.Addr{netip.MustParseAddr("140.82.113.4")}, nil
+			case 4:
+				return []netip.Addr{netip.MustParseAddr("140.82.114.4")}, nil
+			default:
+				return []netip.Addr{netip.MustParseAddr("140.82.114.4")}, nil
+			}
+		}),
+		hostnameLookups:          newHostnameLookupCache(5 * time.Minute),
+		networkWatchCache:        make(map[networkWatchCacheKey]struct{}),
+		networkWatchHosts:        make(map[string]map[uint16]struct{}),
+		hostnameWatchCache:       make(map[hostnameTemplateCacheKey]struct{}),
+		hostnameWatchPortsCache:  make(map[string][]uint16),
+		hostnamePolicyCache:      make(map[hostnamePolicyTemplateCacheKey]uint8),
+		hostnamePortPolicyCache:  make(map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision),
+		executableNetCache:       make(map[executableNetworkPolicyCacheKey]uint8),
+		resolvedNetworkRefreshCh: make(chan struct{}, 1),
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+
+	if resolver.calls != 4 {
+		t.Fatalf("LookupNetIP(github.com) called %d times, want 4 to union rotating answers", resolver.calls)
+	}
+	if len(d.executableNetCache) != 4 {
+		t.Fatalf("expected 4 executable network policies after unioning rotating DNS answers, got %d", len(d.executableNetCache))
+	}
+}
+
+func TestApplyWatchlistSynchronouslyUsesSeedResolversToUnionAdditionalDNSAnswers(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "curl")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(%s): %v", executablePath, err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	if err := store.Save(watchlist.Watchlist{
+		Network: []watchlist.WatchlistEntry{{
+			Destination: "github.com:443",
+			Rules: []watchlist.Rule{{
+				Executable: executablePath,
+				Decision:   "deny",
+			}},
+		}},
+	}); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+
+	systemResolver := fakeNetIPResolver{records: map[string][]netip.Addr{
+		"github.com": {netip.MustParseAddr("140.82.114.4")},
+	}}
+	trustedResolver := fakeNetIPResolver{records: map[string][]netip.Addr{
+		"github.com": {
+			netip.MustParseAddr("140.82.112.4"),
+			netip.MustParseAddr("140.82.112.3"),
+			netip.MustParseAddr("140.82.113.4"),
+		},
+	}}
+
+	d := &Daemon{
+		store:         store,
+		loader:        &fakeLoader{},
+		dnsResolver:   systemResolver,
+		seedResolvers: []taint.NetIPResolver{systemResolver, trustedResolver},
+		hostnameLookups:          newHostnameLookupCache(5 * time.Minute),
+		networkWatchCache:        make(map[networkWatchCacheKey]struct{}),
+		networkWatchHosts:        make(map[string]map[uint16]struct{}),
+		hostnameWatchCache:       make(map[hostnameTemplateCacheKey]struct{}),
+		hostnameWatchPortsCache:  make(map[string][]uint16),
+		hostnamePolicyCache:      make(map[hostnamePolicyTemplateCacheKey]uint8),
+		hostnamePortPolicyCache:  make(map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision),
+		executableNetCache:       make(map[executableNetworkPolicyCacheKey]uint8),
+		resolvedNetworkRefreshCh: make(chan struct{}, 1),
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+
+	if len(d.executableNetCache) != 4 {
+		t.Fatalf("expected 4 executable network policies after unioning system and trusted seed resolvers, got %d", len(d.executableNetCache))
 	}
 }
 
@@ -2762,6 +3147,78 @@ func TestSyncExecutableNetworkPoliciesPreloadsStoredNetworkPolicyForUntaintedPro
 	}
 	if len(loader.taintedPIDs) != 0 {
 		t.Fatalf("taintedPIDs = %v, want none", loader.taintedPIDs)
+	}
+}
+
+func TestSyncObservedExecutablePoliciesDoesNotInstallPoliciesWhenPaused(t *testing.T) {
+	dir := t.TempDir()
+	executablePath := filepath.Join(dir, "curl")
+	if err := os.WriteFile(executablePath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("WriteFile(%s): %v", executablePath, err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:             store,
+		loader:            loader,
+		enforcementPaused: true,
+	}
+
+	d.syncObservedExecutablePolicies("github.com", []netip.Addr{netip.MustParseAddr("140.82.112.4")})
+
+	if len(loader.executableNetPolicies) != 0 {
+		t.Fatalf("expected no executable network policies while enforcement is paused, got %d", len(loader.executableNetPolicies))
+	}
+}
+
+func TestSyncDNSLookupPoliciesDoesNotInstallPoliciesWhenPaused(t *testing.T) {
+	dir := t.TempDir()
+	executablePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable() error: %v", err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	entry, _, err := store.FindOrCreateEntry("network", "", "github.com:443")
+	if err != nil {
+		t.Fatalf("FindOrCreateEntry() error: %v", err)
+	}
+	if _, err := store.AddRule("network", entry.ID, watchlist.Rule{
+		Executable: executablePath,
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:             store,
+		loader:            loader,
+		enforcementPaused: true,
+	}
+
+	d.syncDNSLookupPolicies(uint32(os.Getpid()), "github.com", []netip.Addr{netip.MustParseAddr("140.82.112.4")}, time.Unix(1710000000, 0).UTC())
+
+	if len(loader.networkPolicies) != 0 {
+		t.Fatalf("expected no per-process network policies while enforcement is paused, got %d", len(loader.networkPolicies))
 	}
 }
 

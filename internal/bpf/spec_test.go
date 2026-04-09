@@ -1,6 +1,9 @@
 package bpf
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -102,6 +105,14 @@ func TestNetworkPolicyMapsPresent(t *testing.T) {
 	if taintedPIDs.Type != ebpf.Hash {
 		t.Fatalf("tainted_pids map type = %v, want %v", taintedPIDs.Type, ebpf.Hash)
 	}
+
+	processExecutables, ok := spec.Maps["process_executables"]
+	if !ok {
+		t.Fatal("process_executables map spec not found")
+	}
+	if processExecutables.Type != ebpf.LRUHash {
+		t.Fatalf("process_executables map type = %v, want %v", processExecutables.Type, ebpf.LRUHash)
+	}
 }
 
 func TestNetworkWatchlistMapPresent(t *testing.T) {
@@ -140,6 +151,22 @@ func TestHostnameTemplateMapsPresent(t *testing.T) {
 	if policyMap.Type != ebpf.LRUHash {
 		t.Fatalf("executable_hostname_policy map type = %v, want %v", policyMap.Type, ebpf.LRUHash)
 	}
+
+	watchPortsMap, ok := spec.Maps["hostname_watch_ports"]
+	if !ok {
+		t.Fatal("hostname_watch_ports map spec not found")
+	}
+	if watchPortsMap.Type != ebpf.LRUHash {
+		t.Fatalf("hostname_watch_ports map type = %v, want %v", watchPortsMap.Type, ebpf.LRUHash)
+	}
+
+	policyPortsMap, ok := spec.Maps["executable_hostname_port_policies"]
+	if !ok {
+		t.Fatal("executable_hostname_port_policies map spec not found")
+	}
+	if policyPortsMap.Type != ebpf.LRUHash {
+		t.Fatalf("executable_hostname_port_policies map type = %v, want %v", policyPortsMap.Type, ebpf.LRUHash)
+	}
 }
 
 func TestCreateEventMapsAndProgramsPresent(t *testing.T) {
@@ -169,5 +196,39 @@ func TestCreateEventMapsAndProgramsPresent(t *testing.T) {
 	}
 	if _, ok := spec.Programs["audit_exit_openat"]; !ok {
 		t.Fatal("audit_exit_openat program spec not found")
+	}
+}
+
+func TestAuditSourceDoesNotGateDNSObservationsOnServicePort(t *testing.T) {
+	sourcePath := filepath.Join("audit.c")
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", sourcePath, err)
+	}
+
+	source := string(data)
+	if strings.Contains(source, "if (pending->port != 0 && pending->host[0] != 0)") {
+		t.Fatal("audit_getaddrinfo_ret still suppresses DNS observations when libc omits the service port")
+	}
+}
+
+func TestAuditSourceTracksExecutableIdentityAtExecForNetworkEnforcement(t *testing.T) {
+	sourcePath := filepath.Join("audit.c")
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", sourcePath, err)
+	}
+
+	source := string(data)
+	requiredFragments := []string{
+		"process_executables SEC(\".maps\")",
+		"bpf_map_update_elem(&process_executables",
+		"bpf_map_delete_elem(&process_executables",
+		"bpf_map_lookup_elem(&process_executables",
+	}
+	for _, fragment := range requiredFragments {
+		if !strings.Contains(source, fragment) {
+			t.Fatalf("audit.c missing fragment %q", fragment)
+		}
 	}
 }

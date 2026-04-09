@@ -2,6 +2,11 @@
 
 **Network and Access Runtime Control**
 
+<div align="center">
+  <video src="demo/narc.mp4" controls width="640">
+  </video>
+</div>
+
 NARC is an eBPF-powered Linux security daemon that catches supply-chain attacks before they exfiltrate your secrets. It watches sensitive files (SSH keys, cloud creds, `.env`, kubeconfig, wallet data), taints any process that reads them, and blocks suspicious network egress from tainted processes — all locally, with no cloud dependency.
 
 ```

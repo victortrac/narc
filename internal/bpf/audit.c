@@ -14,6 +14,7 @@ char LICENSE[] SEC("license") = "GPL";
 
 #define DECISION_ALLOW 1
 #define DECISION_DENY  2
+#define MAX_HOST_PORT_POLICIES 8
 
 struct inode_key {
     __u32 dev;
@@ -44,12 +45,39 @@ struct hostname_watch_key {
     __u64 host_hash;
 };
 
+struct hostname_watch_ports_key {
+    __u64 host_hash;
+};
+
+struct hostname_watch_ports_value {
+    __u32 count;
+    __u16 ports[MAX_HOST_PORT_POLICIES];
+};
+
 struct executable_hostname_policy_key {
     __u32 dev;
     __u32 pad;
     __u64 inode;
     __u16 port;
     __u64 host_hash;
+};
+
+struct hostname_port_decision {
+    __u16 port;
+    __u8 decision;
+    __u8 pad;
+};
+
+struct executable_hostname_port_policies_key {
+    __u32 dev;
+    __u32 pad;
+    __u64 inode;
+    __u64 host_hash;
+};
+
+struct executable_hostname_port_policies_value {
+    __u32 count;
+    struct hostname_port_decision entries[MAX_HOST_PORT_POLICIES];
 };
 
 struct executable_network_policy_key {
@@ -59,6 +87,12 @@ struct executable_network_policy_key {
     __u16 family;
     __u16 port;
     __u8 addr[16];
+};
+
+struct executable_identity {
+    __u32 dev;
+    __u32 pad;
+    __u64 inode;
 };
 
 // Note on pid_tgid: bpf_get_current_pid_tgid() returns (tgid << 32) | pid.
@@ -164,6 +198,13 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, struct hostname_watch_ports_key);
+    __type(value, struct hostname_watch_ports_value);
+} hostname_watch_ports SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 16384);
     __type(key, struct executable_hostname_policy_key);
     __type(value, __u8);
@@ -171,10 +212,24 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, struct executable_hostname_port_policies_key);
+    __type(value, struct executable_hostname_port_policies_value);
+} executable_hostname_port_policies SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 131072);
     __type(key, struct executable_network_policy_key);
     __type(value, __u8);
 } executable_network_policy SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, __u32);
+    __type(value, struct executable_identity);
+} process_executables SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -300,6 +355,18 @@ static __always_inline int current_executable_identity(__u32 *dev, __u64 *inode)
     return 1;
 }
 
+static __always_inline int tracked_executable_identity(__u32 tgid, __u32 *dev, __u64 *inode)
+{
+    struct executable_identity *tracked = bpf_map_lookup_elem(&process_executables, &tgid);
+    if (tracked) {
+        *dev = tracked->dev;
+        *inode = tracked->inode;
+        return 1;
+    }
+
+    return current_executable_identity(dev, inode);
+}
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 65536);
@@ -349,34 +416,62 @@ int audit_getaddrinfo_ret(struct pt_regs *ctx)
     __u32 uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
     char comm[16];
     bpf_get_current_comm(&comm, sizeof(comm));
+    __u32 tgid = pid_tgid >> 32;
     __u8 watch_enabled = 0;
     __u8 *decision = 0;
+    struct hostname_watch_ports_value *watch_ports = 0;
+    struct executable_hostname_port_policies_value *policy_ports = 0;
 
-    if (pending->port != 0 && pending->host[0] != 0) {
-        struct hostname_watch_key watch_template = {
-            .port = pending->port,
-            .host_hash = hash_host(pending->host),
-        };
-        if (bpf_map_lookup_elem(&hostname_watchlist, &watch_template))
-            watch_enabled = 1;
+    if (pending->host[0] != 0) {
+        __u64 host_hash = hash_host(pending->host);
+        if (pending->port != 0) {
+            struct hostname_watch_key watch_template = {
+                .port = pending->port,
+                .host_hash = host_hash,
+            };
+            if (bpf_map_lookup_elem(&hostname_watchlist, &watch_template))
+                watch_enabled = 1;
 
-        __u32 exe_dev = 0;
-        __u64 exe_inode = 0;
-        if (current_executable_identity(&exe_dev, &exe_inode)) {
-            struct executable_hostname_policy_key exact_key = {
-                .dev = exe_dev,
-                .inode = exe_inode,
-                .port = pending->port,
-                .host_hash = watch_template.host_hash,
+            __u32 exe_dev = 0;
+            __u64 exe_inode = 0;
+            if (tracked_executable_identity(tgid, &exe_dev, &exe_inode)) {
+                struct executable_hostname_policy_key exact_key = {
+                    .dev = exe_dev,
+                    .inode = exe_inode,
+                    .port = pending->port,
+                    .host_hash = watch_template.host_hash,
+                };
+                decision = bpf_map_lookup_elem(&executable_hostname_policy, &exact_key);
+            }
+            if (!decision) {
+                struct executable_hostname_policy_key wildcard_key = {
+                    .port = pending->port,
+                    .host_hash = host_hash,
+                };
+                decision = bpf_map_lookup_elem(&executable_hostname_policy, &wildcard_key);
+            }
+        } else {
+            struct hostname_watch_ports_key watch_ports_key = {
+                .host_hash = host_hash,
             };
-            decision = bpf_map_lookup_elem(&executable_hostname_policy, &exact_key);
-        }
-        if (!decision) {
-            struct executable_hostname_policy_key wildcard_key = {
-                .port = pending->port,
-                .host_hash = watch_template.host_hash,
-            };
-            decision = bpf_map_lookup_elem(&executable_hostname_policy, &wildcard_key);
+            watch_ports = bpf_map_lookup_elem(&hostname_watch_ports, &watch_ports_key);
+
+            __u32 exe_dev = 0;
+            __u64 exe_inode = 0;
+            if (tracked_executable_identity(tgid, &exe_dev, &exe_inode)) {
+                struct executable_hostname_port_policies_key exact_key = {
+                    .dev = exe_dev,
+                    .inode = exe_inode,
+                    .host_hash = host_hash,
+                };
+                policy_ports = bpf_map_lookup_elem(&executable_hostname_port_policies, &exact_key);
+            }
+            if (!policy_ports) {
+                struct executable_hostname_port_policies_key wildcard_key = {
+                    .host_hash = host_hash,
+                };
+                policy_ports = bpf_map_lookup_elem(&executable_hostname_port_policies, &wildcard_key);
+            }
         }
     }
 
@@ -405,12 +500,44 @@ int audit_getaddrinfo_ret(struct pt_regs *ctx)
                 }
                 if (decision) {
                     struct network_policy_key policy_key = {
-                        .tgid = pid_tgid >> 32,
+                        .tgid = tgid,
                         .family = AF_INET,
                         .port = pending->port,
                     };
                     __builtin_memcpy(policy_key.addr, addr, sizeof(policy_key.addr));
                     bpf_map_update_elem(&network_policy, &policy_key, decision, BPF_ANY);
+                }
+                if (watch_ports) {
+#pragma unroll
+                    for (int j = 0; j < MAX_HOST_PORT_POLICIES; j++) {
+                        if (j >= watch_ports->count)
+                            break;
+                        struct network_watch_key watch_key = {
+                            .family = AF_INET,
+                            .port = watch_ports->ports[j],
+                        };
+                        __builtin_memcpy(watch_key.addr, addr, sizeof(watch_key.addr));
+                        __u8 enabled = 1;
+                        bpf_map_update_elem(&network_watchlist, &watch_key, &enabled, BPF_ANY);
+                    }
+                }
+                if (policy_ports) {
+#pragma unroll
+                    for (int j = 0; j < MAX_HOST_PORT_POLICIES; j++) {
+                        if (j >= policy_ports->count)
+                            break;
+                        struct hostname_port_decision entry = policy_ports->entries[j];
+                        if (entry.decision != DECISION_ALLOW && entry.decision != DECISION_DENY)
+                            continue;
+                        struct network_policy_key policy_key = {
+                            .tgid = tgid,
+                            .family = AF_INET,
+                            .port = entry.port,
+                        };
+                        __builtin_memcpy(policy_key.addr, addr, sizeof(policy_key.addr));
+                        __u8 policy_decision = entry.decision;
+                        bpf_map_update_elem(&network_policy, &policy_key, &policy_decision, BPF_ANY);
+                    }
                 }
                 emit_dns_lookup_event(pid_tgid, uid, AF_INET, addr, pending->host, comm);
             }
@@ -428,12 +555,44 @@ int audit_getaddrinfo_ret(struct pt_regs *ctx)
                 }
                 if (decision) {
                     struct network_policy_key policy_key = {
-                        .tgid = pid_tgid >> 32,
+                        .tgid = tgid,
                         .family = AF_INET6,
                         .port = pending->port,
                     };
                     __builtin_memcpy(policy_key.addr, in6.sin6_addr, sizeof(policy_key.addr));
                     bpf_map_update_elem(&network_policy, &policy_key, decision, BPF_ANY);
+                }
+                if (watch_ports) {
+#pragma unroll
+                    for (int j = 0; j < MAX_HOST_PORT_POLICIES; j++) {
+                        if (j >= watch_ports->count)
+                            break;
+                        struct network_watch_key watch_key = {
+                            .family = AF_INET6,
+                            .port = watch_ports->ports[j],
+                        };
+                        __builtin_memcpy(watch_key.addr, in6.sin6_addr, sizeof(watch_key.addr));
+                        __u8 enabled = 1;
+                        bpf_map_update_elem(&network_watchlist, &watch_key, &enabled, BPF_ANY);
+                    }
+                }
+                if (policy_ports) {
+#pragma unroll
+                    for (int j = 0; j < MAX_HOST_PORT_POLICIES; j++) {
+                        if (j >= policy_ports->count)
+                            break;
+                        struct hostname_port_decision entry = policy_ports->entries[j];
+                        if (entry.decision != DECISION_ALLOW && entry.decision != DECISION_DENY)
+                            continue;
+                        struct network_policy_key policy_key = {
+                            .tgid = tgid,
+                            .family = AF_INET6,
+                            .port = entry.port,
+                        };
+                        __builtin_memcpy(policy_key.addr, in6.sin6_addr, sizeof(policy_key.addr));
+                        __u8 policy_decision = entry.decision;
+                        bpf_map_update_elem(&network_policy, &policy_key, &policy_decision, BPF_ANY);
+                    }
                 }
                 emit_dns_lookup_event(pid_tgid, uid, AF_INET6, in6.sin6_addr, pending->host, comm);
             }
@@ -637,7 +796,7 @@ int BPF_PROG(audit_socket_connect, struct socket *sock, struct sockaddr *address
     if (!decision) {
         __u32 exe_dev = 0;
         __u64 exe_inode = 0;
-        if (current_executable_identity(&exe_dev, &exe_inode)) {
+        if (tracked_executable_identity(tgid, &exe_dev, &exe_inode)) {
             struct executable_network_policy_key exact_key = {
                 .dev = exe_dev,
                 .inode = exe_inode,
@@ -722,9 +881,24 @@ struct {
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(audit_process_exec, struct task_struct *task, pid_t old_pid, struct linux_binprm *bprm)
 {
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 tgid = pid_tgid >> 32;
+    struct executable_identity identity = {};
+    struct file *file = BPF_CORE_READ(bprm, file);
+    if (file) {
+        struct inode *inode = BPF_CORE_READ(file, f_inode);
+        if (inode) {
+            identity.dev = BPF_CORE_READ(inode, i_sb, s_dev);
+            identity.inode = BPF_CORE_READ(inode, i_ino);
+        }
+    }
+    if (identity.inode == 0)
+        current_executable_identity(&identity.dev, &identity.inode);
+    if (identity.inode != 0)
+        bpf_map_update_elem(&process_executables, &tgid, &identity, BPF_ANY);
+
     struct exec_event *e = bpf_ringbuf_reserve(&exec_events, sizeof(*e), 0);
     if (e) {
-        __u64 pid_tgid = bpf_get_current_pid_tgid();
         e->tgid = pid_tgid >> 32;
         e->tid = pid_tgid & 0xFFFFFFFF;
         bpf_get_current_comm(&e->comm, sizeof(e->comm));
@@ -800,9 +974,14 @@ struct {
 SEC("tp_btf/sched_process_exit")
 int BPF_PROG(audit_process_exit, struct task_struct *task)
 {
+    __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 tgid = pid_tgid >> 32;
+    __u32 tid = pid_tgid & 0xFFFFFFFF;
+    if (tgid == tid)
+        bpf_map_delete_elem(&process_executables, &tgid);
+
     struct exit_event *e = bpf_ringbuf_reserve(&exit_events, sizeof(*e), 0);
     if (e) {
-        __u64 pid_tgid = bpf_get_current_pid_tgid();
         e->tgid = pid_tgid >> 32;
         e->tid = pid_tgid & 0xFFFFFFFF;
         bpf_ringbuf_submit(e, 0);

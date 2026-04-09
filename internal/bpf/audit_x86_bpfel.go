@@ -28,6 +28,32 @@ type auditExecutableHostnamePolicyKey struct {
 	HostHash uint64
 }
 
+type auditExecutableHostnamePortPoliciesKey struct {
+	_        structs.HostLayout
+	Dev      uint32
+	Pad      uint32
+	Inode    uint64
+	HostHash uint64
+}
+
+type auditExecutableHostnamePortPoliciesValue struct {
+	_       structs.HostLayout
+	Count   uint32
+	Entries [8]struct {
+		_        structs.HostLayout
+		Port     uint16
+		Decision uint8
+		Pad      uint8
+	}
+}
+
+type auditExecutableIdentity struct {
+	_     structs.HostLayout
+	Dev   uint32
+	Pad   uint32
+	Inode uint64
+}
+
 type auditExecutableNetworkPolicyKey struct {
 	_      structs.HostLayout
 	Dev    uint32
@@ -44,6 +70,17 @@ type auditHostnameWatchKey struct {
 	Port     uint16
 	_        [6]byte
 	HostHash uint64
+}
+
+type auditHostnameWatchPortsKey struct {
+	_        structs.HostLayout
+	HostHash uint64
+}
+
+type auditHostnameWatchPortsValue struct {
+	_     structs.HostLayout
+	Count uint32
+	Ports [8]uint16
 }
 
 type auditInodeKey struct {
@@ -140,22 +177,25 @@ type auditProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type auditMapSpecs struct {
-	CreateEvents             *ebpf.MapSpec `ebpf:"create_events"`
-	DnsLookupEvents          *ebpf.MapSpec `ebpf:"dns_lookup_events"`
-	Events                   *ebpf.MapSpec `ebpf:"events"`
-	ExecEvents               *ebpf.MapSpec `ebpf:"exec_events"`
-	ExecutableHostnamePolicy *ebpf.MapSpec `ebpf:"executable_hostname_policy"`
-	ExecutableNetworkPolicy  *ebpf.MapSpec `ebpf:"executable_network_policy"`
-	ExitEvents               *ebpf.MapSpec `ebpf:"exit_events"`
-	FilePolicy               *ebpf.MapSpec `ebpf:"file_policy"`
-	HostnameWatchlist        *ebpf.MapSpec `ebpf:"hostname_watchlist"`
-	NetworkEvents            *ebpf.MapSpec `ebpf:"network_events"`
-	NetworkPolicy            *ebpf.MapSpec `ebpf:"network_policy"`
-	NetworkWatchlist         *ebpf.MapSpec `ebpf:"network_watchlist"`
-	PendingCreates           *ebpf.MapSpec `ebpf:"pending_creates"`
-	PendingDnsLookups        *ebpf.MapSpec `ebpf:"pending_dns_lookups"`
-	SensitiveInodes          *ebpf.MapSpec `ebpf:"sensitive_inodes"`
-	TaintedPids              *ebpf.MapSpec `ebpf:"tainted_pids"`
+	CreateEvents                   *ebpf.MapSpec `ebpf:"create_events"`
+	DnsLookupEvents                *ebpf.MapSpec `ebpf:"dns_lookup_events"`
+	Events                         *ebpf.MapSpec `ebpf:"events"`
+	ExecEvents                     *ebpf.MapSpec `ebpf:"exec_events"`
+	ExecutableHostnamePolicy       *ebpf.MapSpec `ebpf:"executable_hostname_policy"`
+	ExecutableHostnamePortPolicies *ebpf.MapSpec `ebpf:"executable_hostname_port_policies"`
+	ExecutableNetworkPolicy        *ebpf.MapSpec `ebpf:"executable_network_policy"`
+	ExitEvents                     *ebpf.MapSpec `ebpf:"exit_events"`
+	FilePolicy                     *ebpf.MapSpec `ebpf:"file_policy"`
+	HostnameWatchPorts             *ebpf.MapSpec `ebpf:"hostname_watch_ports"`
+	HostnameWatchlist              *ebpf.MapSpec `ebpf:"hostname_watchlist"`
+	NetworkEvents                  *ebpf.MapSpec `ebpf:"network_events"`
+	NetworkPolicy                  *ebpf.MapSpec `ebpf:"network_policy"`
+	NetworkWatchlist               *ebpf.MapSpec `ebpf:"network_watchlist"`
+	PendingCreates                 *ebpf.MapSpec `ebpf:"pending_creates"`
+	PendingDnsLookups              *ebpf.MapSpec `ebpf:"pending_dns_lookups"`
+	ProcessExecutables             *ebpf.MapSpec `ebpf:"process_executables"`
+	SensitiveInodes                *ebpf.MapSpec `ebpf:"sensitive_inodes"`
+	TaintedPids                    *ebpf.MapSpec `ebpf:"tainted_pids"`
 }
 
 // auditVariableSpecs contains global variables before they are loaded into the kernel.
@@ -184,22 +224,25 @@ func (o *auditObjects) Close() error {
 //
 // It can be passed to loadAuditObjects or ebpf.CollectionSpec.LoadAndAssign.
 type auditMaps struct {
-	CreateEvents             *ebpf.Map `ebpf:"create_events"`
-	DnsLookupEvents          *ebpf.Map `ebpf:"dns_lookup_events"`
-	Events                   *ebpf.Map `ebpf:"events"`
-	ExecEvents               *ebpf.Map `ebpf:"exec_events"`
-	ExecutableHostnamePolicy *ebpf.Map `ebpf:"executable_hostname_policy"`
-	ExecutableNetworkPolicy  *ebpf.Map `ebpf:"executable_network_policy"`
-	ExitEvents               *ebpf.Map `ebpf:"exit_events"`
-	FilePolicy               *ebpf.Map `ebpf:"file_policy"`
-	HostnameWatchlist        *ebpf.Map `ebpf:"hostname_watchlist"`
-	NetworkEvents            *ebpf.Map `ebpf:"network_events"`
-	NetworkPolicy            *ebpf.Map `ebpf:"network_policy"`
-	NetworkWatchlist         *ebpf.Map `ebpf:"network_watchlist"`
-	PendingCreates           *ebpf.Map `ebpf:"pending_creates"`
-	PendingDnsLookups        *ebpf.Map `ebpf:"pending_dns_lookups"`
-	SensitiveInodes          *ebpf.Map `ebpf:"sensitive_inodes"`
-	TaintedPids              *ebpf.Map `ebpf:"tainted_pids"`
+	CreateEvents                   *ebpf.Map `ebpf:"create_events"`
+	DnsLookupEvents                *ebpf.Map `ebpf:"dns_lookup_events"`
+	Events                         *ebpf.Map `ebpf:"events"`
+	ExecEvents                     *ebpf.Map `ebpf:"exec_events"`
+	ExecutableHostnamePolicy       *ebpf.Map `ebpf:"executable_hostname_policy"`
+	ExecutableHostnamePortPolicies *ebpf.Map `ebpf:"executable_hostname_port_policies"`
+	ExecutableNetworkPolicy        *ebpf.Map `ebpf:"executable_network_policy"`
+	ExitEvents                     *ebpf.Map `ebpf:"exit_events"`
+	FilePolicy                     *ebpf.Map `ebpf:"file_policy"`
+	HostnameWatchPorts             *ebpf.Map `ebpf:"hostname_watch_ports"`
+	HostnameWatchlist              *ebpf.Map `ebpf:"hostname_watchlist"`
+	NetworkEvents                  *ebpf.Map `ebpf:"network_events"`
+	NetworkPolicy                  *ebpf.Map `ebpf:"network_policy"`
+	NetworkWatchlist               *ebpf.Map `ebpf:"network_watchlist"`
+	PendingCreates                 *ebpf.Map `ebpf:"pending_creates"`
+	PendingDnsLookups              *ebpf.Map `ebpf:"pending_dns_lookups"`
+	ProcessExecutables             *ebpf.Map `ebpf:"process_executables"`
+	SensitiveInodes                *ebpf.Map `ebpf:"sensitive_inodes"`
+	TaintedPids                    *ebpf.Map `ebpf:"tainted_pids"`
 }
 
 func (m *auditMaps) Close() error {
@@ -209,15 +252,18 @@ func (m *auditMaps) Close() error {
 		m.Events,
 		m.ExecEvents,
 		m.ExecutableHostnamePolicy,
+		m.ExecutableHostnamePortPolicies,
 		m.ExecutableNetworkPolicy,
 		m.ExitEvents,
 		m.FilePolicy,
+		m.HostnameWatchPorts,
 		m.HostnameWatchlist,
 		m.NetworkEvents,
 		m.NetworkPolicy,
 		m.NetworkWatchlist,
 		m.PendingCreates,
 		m.PendingDnsLookups,
+		m.ProcessExecutables,
 		m.SensitiveInodes,
 		m.TaintedPids,
 	)

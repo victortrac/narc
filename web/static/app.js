@@ -48,12 +48,14 @@
   var MAX_LIVE_ROWS = 200;
   var PENDING_DELETE_MS = 5000;
   var PENDING_DELETE_FADE_MS = 400;
+  var CONSOLE_MODES = ['workspace', 'monitoring'];
   var WORKSPACE_MODES = ['policies', 'audit'];
   var RULES_VIEWS = ['watchlist', 'raw'];
   var flashTimer = null;
   var watchlistJumpTimer = null;
 
   var state = {
+    consoleMode: 'workspace',
     activeMode: 'policies',
     rulesView: 'watchlist',
     selectedEventId: '',
@@ -69,6 +71,8 @@
     pendingDeletes: { entries: {}, rules: {} },
     searchQuery: '',
     searchFilter: 'all',
+    liveSearchQuery: '',
+    liveDecisionFilter: '',
     settingsLoaded: false,
     enforcementPaused: false
   };
@@ -202,6 +206,20 @@
     setActiveMode(modeFromHash(window.location.hash), false);
   }
 
+  function setConsoleMode(mode) {
+    if (CONSOLE_MODES.indexOf(mode) === -1) mode = 'workspace';
+    state.consoleMode = mode;
+
+    document.querySelectorAll('.console-mode-tab').forEach(function (tab) {
+      var active = tab.dataset.consoleMode === mode;
+      tab.classList.toggle('active', active);
+      tab.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+
+    var center = document.getElementById('command-center');
+    if (center) center.setAttribute('data-console-mode', mode);
+  }
+
   function setActiveMode(mode, updateHash) {
     if (WORKSPACE_MODES.indexOf(mode) === -1) mode = 'policies';
     state.activeMode = mode;
@@ -221,6 +239,12 @@
     renderPoliciesWorkspace();
     renderAuditTable();
   }
+
+  document.querySelectorAll('.console-mode-tab').forEach(function (tab) {
+    tab.addEventListener('click', function () {
+      setConsoleMode(tab.dataset.consoleMode);
+    });
+  });
 
   document.querySelectorAll('.mode-tab').forEach(function (tab) {
     tab.addEventListener('click', function () {
@@ -670,13 +694,38 @@
     return stream.contains(selection.getRangeAt(0).commonAncestorContainer);
   }
 
+  function liveDecisionMatches(event, filter) {
+    if (!filter) return true;
+    var decision = decisionLabel(event && event.decision);
+    if (filter === 'allow' || filter === 'allowed') return decision === 'allow' || decision === 'allowed';
+    if (filter === 'deny' || filter === 'denied') return decision === 'deny' || decision === 'denied';
+    return decision === filter;
+  }
+
+  function matchesLiveLogFilters(event) {
+    var query = String(state.liveSearchQuery || '').toLowerCase();
+    var decisionFilter = String(state.liveDecisionFilter || '').toLowerCase();
+    if (!liveDecisionMatches(event, decisionFilter)) return false;
+    if (!query) return true;
+
+    var hay =
+      eventExecutable(event) + ' ' +
+      formatResource(event) + ' ' +
+      String(event.decision || '') + ' ' +
+      String(event.taint_reason || '') + ' ' +
+      String((event.provider_tags || []).join(' ')) + ' ' +
+      String(formatActor(event) || '');
+    return hay.toLowerCase().indexOf(query) !== -1;
+  }
+
   function renderLiveLog() {
     var container = document.getElementById('events-stream');
-    var eventsToRender = state.allEvents.slice(0, MAX_LIVE_ROWS);
+    var filtered = state.allEvents.filter(matchesLiveLogFilters);
+    var eventsToRender = filtered.slice(0, MAX_LIVE_ROWS);
     document.getElementById('live-count').textContent = String(eventsToRender.length);
 
     if (!eventsToRender.length) {
-      container.innerHTML = '<div class="empty-state">Waiting for events...</div>';
+      container.innerHTML = '<div class="empty-state">' + (state.allEvents.length ? 'No live events match the current filters.' : 'Waiting for events...') + '</div>';
       return;
     }
 
@@ -705,7 +754,6 @@
     setRulesView(state.rulesView);
     renderWatchlistAccordion();
     renderMutedAlerts();
-    renderTaintContext();
   }
 
   function renderPolicyFocusPanel() {
@@ -725,8 +773,10 @@
     var futureState = renderFutureStateBadge(event);
     var controls = renderLiveRowActions(event);
     var watchTargetControl = renderMatchingWatchTargetButton(event);
+    var matchingRule = findMatchingRuleForEvent(event);
     var pid = displayEventPid(event);
     var focusActions = [];
+    var tags = Array.isArray(event.provider_tags) && event.provider_tags.length ? event.provider_tags.join(', ') : 'tainted';
     if (controls) focusActions.push(controls);
     if (watchTargetControl) focusActions.push(watchTargetControl);
     panel.innerHTML =
@@ -734,8 +784,8 @@
         '<div class="focus-header">' +
           '<div>' +
             '<p class="eyebrow">Selected Event</p>' +
-            '<h3 class="focus-title">Live Log Context</h3>' +
-            '<p class="panel-copy">These actions apply to the event currently selected in the live log.</p>' +
+            '<h3 class="focus-title">Inspector</h3>' +
+            '<p class="panel-copy">Plain click focuses this event. Dragging across the console keeps text selection intact for copying.</p>' +
           '</div>' +
           (futureState ? '<div>' + futureState + '</div>' : '') +
         '</div>' +
@@ -751,6 +801,18 @@
           (event.tainted ? '<span class="taint-chip">' + esc(event.taint_reason || 'tainted') + '</span>' : '<span class="meta-chip">clean</span>') +
         '</div>' +
         '<div class="focus-actions">' + focusActions.join('') + '</div>' +
+        (matchingRule ?
+          '<div class="inspector-section">' +
+            '<p class="eyebrow">Matched Rule</p>' +
+            '<div class="inspector-section-title">' + esc(String(matchingRule.decision || '').toUpperCase()) + '</div>' +
+            '<p class="panel-copy">' + esc(matchingRule.executable || matchingRule.resource || 'Rule attached to the selected watch target') + '</p>' +
+          '</div>' : '') +
+        (event.tainted ?
+          '<div class="inspector-section">' +
+            '<p class="eyebrow">Why NARC Cared</p>' +
+            '<div class="inspector-section-title">' + esc(event.taint_reason || 'Inherited sensitive context') + '</div>' +
+            '<p class="panel-copy">' + esc(tags) + '</p>' +
+          '</div>' : '') +
       '</div>';
   }
 
@@ -1516,6 +1578,7 @@
   window.selectLiveEvent = function (eventId) {
     if (hasLiveLogTextSelection()) return;
     state.selectedEventId = eventId;
+    setConsoleMode('workspace');
     if (state.activeMode !== 'policies') {
       setActiveMode('policies', true);
       return;
@@ -1526,6 +1589,7 @@
 
   window.focusAuditEvent = function (eventId) {
     state.selectedEventId = eventId;
+    setConsoleMode('workspace');
     setActiveMode('policies', true);
   };
 
@@ -1546,6 +1610,7 @@
     } else {
       renderPoliciesWorkspace();
     }
+    setConsoleMode('workspace');
 
     if (window.location.hash !== '#policies') {
       window.location.hash = '#policies';
@@ -2163,6 +2228,22 @@
     });
   });
 
+  var liveSearchInput = document.getElementById('live-search');
+  if (liveSearchInput) {
+    liveSearchInput.addEventListener('input', function () {
+      state.liveSearchQuery = liveSearchInput.value;
+      renderLiveLog();
+    });
+  }
+
+  var liveDecisionFilter = document.getElementById('live-filter-decision');
+  if (liveDecisionFilter) {
+    liveDecisionFilter.addEventListener('change', function () {
+      state.liveDecisionFilter = liveDecisionFilter.value;
+      renderLiveLog();
+    });
+  }
+
   // ── Audit search listeners ──
 
   document.getElementById('audit-search').addEventListener('input', renderAuditTable);
@@ -2226,6 +2307,7 @@
     connectWS();
   }
 
+  setConsoleMode(state.consoleMode);
   applyHashMode();
 
 })();

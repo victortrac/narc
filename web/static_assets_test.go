@@ -31,6 +31,7 @@ func TestIndexHTMLUsesSinglePageCommandCenterShell(t *testing.T) {
 		`id="command-center"`,
 		`id="workspace-pane"`,
 		`id="live-log-pane"`,
+		`data-console-mode="workspace"`,
 		`data-mode="policies"`,
 		`data-mode="audit"`,
 	}
@@ -41,6 +42,23 @@ func TestIndexHTMLUsesSinglePageCommandCenterShell(t *testing.T) {
 	}
 	if strings.Contains(html, `data-mode="watchlist"`) {
 		t.Fatalf("expected standalone watchlist mode to be removed")
+	}
+}
+
+func TestIndexHTMLAddsConsoleModeTabsAndMonitoringFilters(t *testing.T) {
+	html := readStaticFile(t, "static/index.html")
+
+	for _, marker := range []string{
+		`class="console-mode-tabs"`,
+		`data-console-mode="workspace"`,
+		`data-console-mode="monitoring"`,
+		`id="live-search"`,
+		`id="live-filter-decision"`,
+		`Select text to copy`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in the dense desktop console shell", marker)
+		}
 	}
 }
 
@@ -329,6 +347,24 @@ func TestAppJSPreservesLiveLogTextSelection(t *testing.T) {
 	}
 }
 
+func TestAppJSSupportsConsoleModesAndLiveLogFilters(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		"CONSOLE_MODES",
+		"consoleMode",
+		"setConsoleMode",
+		"liveSearchQuery",
+		"liveDecisionFilter",
+		"live-search",
+		"live-filter-decision",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for console layout controls", marker)
+		}
+	}
+}
+
 func TestAppJSDisplaysPIDAndNetworkIPDetails(t *testing.T) {
 	js := readStaticFile(t, "static/app.js")
 
@@ -405,8 +441,14 @@ func TestStyleCSSKeepsHiddenViewsHiddenAndUsesSplitShell(t *testing.T) {
 	if !strings.Contains(css, "#live-log-pane") {
 		t.Fatalf("expected persistent live log pane styling")
 	}
-	if !strings.Contains(css, "grid-template-rows: minmax(0, 1fr) minmax(220px, 280px);") {
-		t.Fatalf("expected top workspace plus capped bottom log split")
+	for _, marker := range []string{
+		"#command-center[data-console-mode=\"workspace\"]",
+		"#command-center[data-console-mode=\"monitoring\"]",
+		"transition: grid-template-rows",
+	} {
+		if !strings.Contains(css, marker) {
+			t.Fatalf("expected accordion-band shell marker %q", marker)
+		}
 	}
 }
 
@@ -424,6 +466,15 @@ func TestStyleCSSUsesTerminalLikeLiveLogPresentation(t *testing.T) {
 	}
 	if !strings.Contains(css, "user-select: text;") {
 		t.Fatalf("expected live log text to remain selectable")
+	}
+	for _, marker := range []string{
+		".live-log-toolbar",
+		".console-mode-tabs",
+		".inspector-panel",
+	} {
+		if !strings.Contains(css, marker) {
+			t.Fatalf("expected dense console marker %q", marker)
+		}
 	}
 }
 

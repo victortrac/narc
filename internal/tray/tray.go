@@ -33,6 +33,7 @@ type EventSource interface {
 	RecentDeniedEvents(n int) []events.Event
 	Subscribe() <-chan struct{}
 	EnforcementPaused() bool
+	LastEnforcementChange() string
 	ToggleEnforcementPaused() (bool, error)
 }
 
@@ -59,6 +60,9 @@ func Run(ctx context.Context, cfg Config, onReady func()) {
 		systray.SetIcon(iconNeutral)
 		systray.SetTooltip("NARC")
 
+		statusItem := systray.AddMenuItem("", "")
+		statusItem.Hide()
+
 		// Event menu items (initially hidden).
 		eventItems := make([]*systray.MenuItem, maxMenuEvents)
 		for i := range eventItems {
@@ -76,7 +80,7 @@ func Run(ctx context.Context, cfg Config, onReady func()) {
 			onReady()
 		}
 
-		go updateLoop(ctx, cfg, eventItems, mPause)
+		go updateLoop(ctx, cfg, statusItem, eventItems, mPause)
 
 		go func() {
 			for {
@@ -124,27 +128,37 @@ func Run(ctx context.Context, cfg Config, onReady func()) {
 	})
 }
 
-func updateLoop(ctx context.Context, cfg Config, items []*systray.MenuItem, pauseItem *systray.MenuItem) {
+func updateLoop(ctx context.Context, cfg Config, statusItem *systray.MenuItem, items []*systray.MenuItem, pauseItem *systray.MenuItem) {
 	var changeCh <-chan struct{}
 	if cfg.Source != nil {
 		changeCh = cfg.Source.Subscribe()
 	}
 
 	// Run once immediately, then on each change signal.
-	update(cfg, items, pauseItem)
+	update(cfg, statusItem, items, pauseItem)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-changeCh:
-			update(cfg, items, pauseItem)
+			update(cfg, statusItem, items, pauseItem)
 		}
 	}
 }
 
-func update(cfg Config, items []*systray.MenuItem, pauseItem *systray.MenuItem) {
+func update(cfg Config, statusItem *systray.MenuItem, items []*systray.MenuItem, pauseItem *systray.MenuItem) {
 	if cfg.Source == nil {
 		return
+	}
+
+	if statusItem != nil {
+		message := strings.TrimSpace(cfg.Source.LastEnforcementChange())
+		if message == "" {
+			statusItem.Hide()
+		} else {
+			statusItem.SetTitle(message)
+			statusItem.Show()
+		}
 	}
 
 	if pauseItem != nil {
