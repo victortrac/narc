@@ -1521,7 +1521,7 @@
 
       if (!state.selectedEventId && msg.data && msg.data.id) state.selectedEventId = msg.data.id;
       renderLiveLog();
-      renderPoliciesWorkspace();
+      renderPolicyFocusPanel();
       if (state.activeMode === 'audit') renderAuditTable();
     });
 

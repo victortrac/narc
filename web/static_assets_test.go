@@ -279,6 +279,22 @@ func TestAppJSRefreshesRulesDataOnExternalEventUpdates(t *testing.T) {
 	}
 }
 
+func TestAppJSLiveEventsDoNotRerenderPolicyEditor(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	pattern := regexp.MustCompile(`ws\.addEventListener\('message',[\s\S]+?ws\.addEventListener\('close',`)
+	handler := pattern.FindString(js)
+	if handler == "" {
+		t.Fatalf("expected to find websocket message handler")
+	}
+	if strings.Contains(handler, "renderPoliciesWorkspace()") {
+		t.Fatalf("expected live websocket events not to rebuild the policy editor")
+	}
+	if !strings.Contains(handler, "renderPolicyFocusPanel()") {
+		t.Fatalf("expected live websocket events to refresh the selected-event inspector")
+	}
+}
+
 func TestAppJSPreservesRawWatchlistDraftAcrossBackgroundRefreshes(t *testing.T) {
 	js := readStaticFile(t, "static/app.js")
 
