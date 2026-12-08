@@ -15,19 +15,33 @@ const (
 	sweepMapThreshold = 1024
 )
 
+type eventDedupKey struct {
+	eventType   EventType
+	pid         uint32
+	uid         uint32
+	tainted     bool
+	needsReview bool
+	executable  string
+	resource    string
+	port        uint16
+	decision    string
+}
+
 // Processor receives raw events and manages the pending prompt queue.
 type Processor struct {
 	eventCh              chan Event
 	promptCh             chan Prompt
 	mu                   sync.RWMutex
 	prompts              map[string]*Prompt
-	dedup                map[string]time.Time
+	dedup                map[eventDedupKey]time.Time
 	dedupTTL             time.Duration
 	lastSweep            time.Time
 	dedupSweepThreshold  int
 	promptSweepThreshold int
 	eventLog             []Event
+	eventHead            int
 	maxEvents            int
+	unackedCount         int
 	subscribers          []chan struct{}
 }
 
@@ -41,7 +55,7 @@ func NewProcessor(eventCh chan Event, dedupTTL time.Duration, maxEvents int) *Pr
 		eventCh:              eventCh,
 		promptCh:             make(chan Prompt, 100),
 		prompts:              make(map[string]*Prompt),
-		dedup:                make(map[string]time.Time),
+		dedup:                make(map[eventDedupKey]time.Time),
 		dedupTTL:             dedupTTL,
 		lastSweep:            time.Now(),
 		dedupSweepThreshold:  sweepMapThreshold,
@@ -113,7 +127,6 @@ func (p *Processor) HandleEvent(e Event) {
 // Denied events that still need review create review prompts; other events do not.
 // The returned Event contains the assigned ID, timestamp, and normalized decision.
 func (p *Processor) RecordEvent(e Event) (Event, bool) {
-	e = cloneEvent(e)
 	now := time.Now()
 	e.Timestamp = now
 
@@ -127,8 +140,29 @@ func (p *Processor) RecordEvent(e Event) (Event, bool) {
 	}
 
 	decisionKey := strings.ToLower(strings.TrimSpace(e.Decision))
-	dedupKey := fmt.Sprintf("%d|%d|%d|%t|%t|%s|%s|%s",
-		e.Type, e.PID, e.UID, e.Tainted, e.NeedsReview, e.Executable, dedupResource(e), decisionKey)
+	res, port := dedupResource(e)
+	dedupKey := eventDedupKey{
+		eventType:   e.Type,
+		pid:         e.PID,
+		uid:         e.UID,
+		tainted:     e.Tainted,
+		needsReview: e.NeedsReview,
+		executable:  e.Executable,
+		resource:    res,
+		port:        port,
+		decision:    decisionKey,
+	}
+
+	// Fast-path dedup check under RLock to avoid cloning and crypto/rand ID generation on duplicates.
+	p.mu.RLock()
+	if last, seen := p.dedup[dedupKey]; seen && now.Sub(last) < p.dedupTTL {
+		p.mu.RUnlock()
+		return Event{}, false
+	}
+	p.mu.RUnlock()
+
+	e = cloneEvent(e)
+	e.ID = generateEventID()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -138,17 +172,19 @@ func (p *Processor) RecordEvent(e Event) (Event, bool) {
 	}
 	p.dedup[dedupKey] = now
 
-	e.ID = generateEventID()
-
-	p.eventLog = append(p.eventLog, e)
-	if len(p.eventLog) > p.maxEvents {
-		excess := len(p.eventLog) - p.maxEvents
-		for i := 0; i < excess; i++ {
-			delete(p.prompts, p.eventLog[i].ID)
+	if len(p.eventLog) < p.maxEvents {
+		p.eventLog = append(p.eventLog, e)
+	} else {
+		evicted := p.eventLog[p.eventHead]
+		delete(p.prompts, evicted.ID)
+		if evicted.NeedsReview {
+			p.unackedCount--
 		}
-		copy(p.eventLog, p.eventLog[excess:])
-		clear(p.eventLog[p.maxEvents:])
-		p.eventLog = p.eventLog[:p.maxEvents]
+		p.eventLog[p.eventHead] = e
+		p.eventHead = (p.eventHead + 1) % p.maxEvents
+	}
+	if e.NeedsReview {
+		p.unackedCount++
 	}
 
 	if now.Sub(p.lastSweep) >= sweepInterval ||
@@ -192,7 +228,7 @@ func (p *Processor) RecordEvent(e Event) (Event, bool) {
 	return cloneEvent(e), true
 }
 
-func dedupResource(e Event) string {
+func dedupResource(e Event) (string, uint16) {
 	switch e.Type {
 	case NetworkConnect:
 		host := strings.TrimSpace(e.DestinationHost)
@@ -211,12 +247,16 @@ func dedupResource(e Event) string {
 				host = strings.TrimSuffix(strings.ToLower(host), ".")
 			}
 		}
-		return fmt.Sprintf("%s:%d", host, e.DestinationPort)
+		return host, e.DestinationPort
 	case FileCreate, FileAccess:
 		fallthrough
 	default:
-		return e.FilePath
+		return e.FilePath, 0
 	}
+}
+
+func (p *Processor) eventAtLocked(logicalIdx int) *Event {
+	return &p.eventLog[(p.eventHead+logicalIdx)%len(p.eventLog)]
 }
 
 // RespondToPrompt atomically marks an open prompt as responded with the given decision.
@@ -233,9 +273,13 @@ func (p *Processor) RespondToPrompt(promptID string, decision string) bool {
 	pr.Event.Decision = decision
 	pr.Event.NeedsReview = false
 	for i := len(p.eventLog) - 1; i >= 0; i-- {
-		if p.eventLog[i].ID == pr.Event.ID {
-			p.eventLog[i].Decision = decision
-			p.eventLog[i].NeedsReview = false
+		ev := p.eventAtLocked(i)
+		if ev.ID == pr.Event.ID {
+			if ev.NeedsReview {
+				p.unackedCount--
+			}
+			ev.Decision = decision
+			ev.NeedsReview = false
 			break
 		}
 	}
@@ -248,22 +292,26 @@ func (p *Processor) ReviewEvent(eventID string, action string, reviewedAt time.T
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	for i := range p.eventLog {
-		if p.eventLog[i].ID != eventID {
+	for i := len(p.eventLog) - 1; i >= 0; i-- {
+		ev := p.eventAtLocked(i)
+		if ev.ID != eventID {
 			continue
 		}
-		p.eventLog[i].NeedsReview = false
-		p.eventLog[i].ReviewAction = action
+		if ev.NeedsReview {
+			p.unackedCount--
+		}
+		ev.NeedsReview = false
+		ev.ReviewAction = action
 		reviewedCopy := reviewedAt
-		p.eventLog[i].ReviewedAt = &reviewedCopy
+		ev.ReviewedAt = &reviewedCopy
 
 		if pr, ok := p.prompts[eventID]; ok {
 			pr.Responded = true
-			pr.Event = cloneEvent(p.eventLog[i])
+			pr.Event = cloneEvent(*ev)
 		}
 
 		p.notifySubscribers()
-		return cloneEvent(p.eventLog[i]), true
+		return cloneEvent(*ev), true
 	}
 
 	return Event{}, false
@@ -287,8 +335,9 @@ func (p *Processor) GetEvent(id string) (Event, bool) {
 	defer p.mu.RUnlock()
 
 	for i := len(p.eventLog) - 1; i >= 0; i-- {
-		if p.eventLog[i].ID == id {
-			return cloneEvent(p.eventLog[i]), true
+		ev := p.eventAtLocked(i)
+		if ev.ID == id {
+			return cloneEvent(*ev), true
 		}
 	}
 	return Event{}, false
@@ -310,12 +359,23 @@ func (p *Processor) PendingPrompts() []Prompt {
 
 // Events returns a copy of the event log.
 func (p *Processor) Events() []Event {
+	return p.EventsWindow(0)
+}
+
+// EventsWindow returns up to limit of the most recent events in chronological order.
+// If limit <= 0 or limit >= log size, all recorded events are returned.
+func (p *Processor) EventsWindow(limit int) []Event {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	result := make([]Event, len(p.eventLog))
-	for i := range p.eventLog {
-		result[i] = cloneEvent(p.eventLog[i])
+	n := len(p.eventLog)
+	start := 0
+	if limit > 0 && limit < n {
+		start = n - limit
+	}
+	result := make([]Event, n-start)
+	for i := start; i < n; i++ {
+		result[i-start] = cloneEvent(*p.eventAtLocked(i))
 	}
 	return result
 }
@@ -325,12 +385,7 @@ func (p *Processor) HasUnackedDenies() bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	for i := range p.eventLog {
-		if p.eventLog[i].NeedsReview {
-			return true
-		}
-	}
-	return false
+	return p.unackedCount > 0
 }
 
 // RecentDeniedEvents returns the n most recent denied events, most recent first.
@@ -340,8 +395,9 @@ func (p *Processor) RecentDeniedEvents(n int) []Event {
 
 	var result []Event
 	for i := len(p.eventLog) - 1; i >= 0 && len(result) < n; i-- {
-		if strings.EqualFold(p.eventLog[i].Decision, "denied") {
-			result = append(result, cloneEvent(p.eventLog[i]))
+		ev := p.eventAtLocked(i)
+		if strings.EqualFold(ev.Decision, "denied") {
+			result = append(result, cloneEvent(*ev))
 		}
 	}
 	return result

@@ -80,6 +80,11 @@ func shouldChown(euid, egid, uid, gid int) bool {
 // using a file-descriptor chown on an O_NOFOLLOW directory handle to avoid
 // symlink TOCTOU races.
 func EnsureDirOwned(path string, mode os.FileMode) error {
+	uid, gid := RealOwnership()
+	return ensureDirOwnedWith(path, mode, uid, gid)
+}
+
+func ensureDirOwnedWith(path string, mode os.FileMode, uid, gid int) error {
 	cleanPath := filepath.Clean(path)
 	if info, err := os.Lstat(cleanPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -102,7 +107,6 @@ func EnsureDirOwned(path string, mode os.FileMode) error {
 	}
 	defer dirFile.Close()
 
-	uid, gid := RealOwnership()
 	if shouldChown(os.Geteuid(), os.Getegid(), uid, gid) {
 		if err := dirFile.Chown(uid, gid); err != nil {
 			return err
@@ -122,8 +126,9 @@ func WriteFileOwned(path string, data []byte, mode os.FileMode) error {
 // WriteFileOwnedAtomic writes data via a temp file, applies fd-based chown and
 // chmod before closing, and atomically renames it into place.
 func WriteFileOwnedAtomic(path string, data []byte, mode os.FileMode, tempPattern string) error {
+	uid, gid := RealOwnership()
 	dir := filepath.Dir(path)
-	if err := EnsureDirOwned(dir, 0700); err != nil {
+	if err := ensureDirOwnedWith(dir, 0700, uid, gid); err != nil {
 		return err
 	}
 	if tempPattern == "" {
@@ -147,7 +152,6 @@ func WriteFileOwnedAtomic(path string, data []byte, mode os.FileMode, tempPatter
 		return err
 	}
 
-	uid, gid := RealOwnership()
 	if shouldChown(os.Geteuid(), os.Getegid(), uid, gid) {
 		if err := tmp.Chown(uid, gid); err != nil {
 			_ = tmp.Close()

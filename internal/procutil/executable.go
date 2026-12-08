@@ -29,6 +29,23 @@ func resolveExecutableStrict(pid uint32, readPath func(uint32) string) string {
 	return strings.TrimSpace(readPath(pid))
 }
 
+// LookupCommPath resolves an executable path from PATH using the kernel comm name.
+func LookupCommPath(comm string) string {
+	return lookupCommPath(comm, exec.LookPath)
+}
+
+func lookupCommPath(comm string, lookPath func(string) (string, error)) string {
+	comm = strings.TrimSpace(comm)
+	if comm == "" || lookPath == nil {
+		return ""
+	}
+	path, err := lookPath(comm)
+	if err != nil {
+		return ""
+	}
+	return path
+}
+
 func resolveExecutable(pid uint32, comm string, readPath func(uint32) string, lookPath func(string) (string, error)) string {
 	if readPath != nil {
 		if path := strings.TrimSpace(readPath(pid)); path != "" {
@@ -36,16 +53,7 @@ func resolveExecutable(pid uint32, comm string, readPath func(uint32) string, lo
 		}
 	}
 
-	comm = strings.TrimSpace(comm)
-	if comm == "" {
-		return ""
-	}
-
-	path, err := lookPath(comm)
-	if err != nil {
-		return ""
-	}
-	return path
+	return lookupCommPath(comm, lookPath)
 }
 
 func readExecutablePath(pid uint32) string {

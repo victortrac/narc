@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 
@@ -37,10 +36,15 @@ func (s *Store) Load() (State, error) {
 
 // Save writes state to disk atomically.
 func (s *Store) Save(state State) error {
+	data, err := json.MarshalIndent(normalizeState(state), "", "  ")
+	if err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.saveLocked(normalizeState(state))
+	return s.writeBytesLocked(data)
 }
 
 // RestoreForBoot loads state and rewrites it for the supplied boot ID.
@@ -49,11 +53,12 @@ func (s *Store) RestoreForBoot(bootID string) (State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	state, err := s.loadLocked()
+	state, existed, err := s.loadLockedWithExists()
 	if err != nil {
 		return State{}, err
 	}
 
+	changed := !existed
 	state = normalizeState(state)
 	if len(state.LiveProcesses) > 0 && (state.BootID == "" || bootID == "" || state.BootID != bootID) {
 		pids := make([]uint32, 0, len(state.LiveProcesses))
@@ -76,41 +81,51 @@ func (s *Store) RestoreForBoot(bootID string) (State, error) {
 			})
 		}
 		state.LiveProcesses = make(map[uint32]LiveProcess)
+		changed = true
 	}
-	state.BootID = bootID
+	if state.BootID != bootID {
+		state.BootID = bootID
+		changed = true
+	}
 
-	if err := s.saveLocked(state); err != nil {
-		return State{}, err
+	if changed {
+		if err := s.saveLocked(state); err != nil {
+			return State{}, err
+		}
 	}
 	return state, nil
 }
 
 func (s *Store) loadLocked() (State, error) {
+	state, _, err := s.loadLockedWithExists()
+	return state, err
+}
+
+func (s *Store) loadLockedWithExists() (State, bool, error) {
 	data, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return zeroState(), nil
+		return zeroState(), false, nil
 	}
 	if err != nil {
-		return State{}, err
+		return State{}, false, err
 	}
 
 	var state State
 	if err := json.Unmarshal(data, &state); err != nil {
-		return State{}, err
+		return State{}, true, err
 	}
-	return normalizeState(state), nil
+	return normalizeState(state), true, nil
 }
 
 func (s *Store) saveLocked(state State) error {
-	if err := userctx.EnsureDirOwned(filepath.Dir(s.path), 0700); err != nil {
-		return err
-	}
-
 	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
 	}
+	return s.writeBytesLocked(data)
+}
 
+func (s *Store) writeBytesLocked(data []byte) error {
 	return userctx.WriteFileOwnedAtomic(s.path, data, 0600, ".taint-state-*.tmp")
 }
 

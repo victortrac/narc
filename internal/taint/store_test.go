@@ -200,3 +200,44 @@ func TestStorePermissionsAndEmptyBootIDHandling(t *testing.T) {
 		}
 	}
 }
+
+func TestRestoreForBootSkipsDiskWriteWhenUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "taint-state.json")
+
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+
+	now := time.Unix(1710000000, 0).UTC()
+	if err := store.Save(State{
+		BootID: "boot-same",
+		LiveProcesses: map[uint32]LiveProcess{
+			100: {PID: 100, Executable: "/usr/bin/a", ProviderTags: []string{"aws"}, FirstSeenAt: now, LastUpdatedAt: now},
+		},
+	}); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+
+	past := time.Unix(1700000000, 0)
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatalf("Chtimes() error: %v", err)
+	}
+
+	restored, err := store.RestoreForBoot("boot-same")
+	if err != nil {
+		t.Fatalf("RestoreForBoot() error: %v", err)
+	}
+	if len(restored.LiveProcesses) != 1 {
+		t.Fatalf("expected 1 live process, got %d", len(restored.LiveProcesses))
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat() error: %v", err)
+	}
+	if !info.ModTime().Equal(past) {
+		t.Fatalf("expected unchanged RestoreForBoot to skip disk write, modtime changed from %v to %v", past, info.ModTime())
+	}
+}

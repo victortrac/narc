@@ -67,6 +67,7 @@ func EnsureToken(configDir string) (string, error) {
 // Middleware returns an HTTP middleware that rejects requests whose
 // Authorization header does not carry the valid Bearer token with 401.
 func Middleware(validToken string) func(http.Handler) http.Handler {
+	validTokenBytes := []byte(validToken)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := r.Header.Get("Authorization")
@@ -76,7 +77,7 @@ func Middleware(validToken string) func(http.Handler) http.Handler {
 				return
 			}
 			token := authHeader[len(prefix):]
-			if validToken == "" || subtle.ConstantTimeCompare([]byte(token), []byte(validToken)) != 1 {
+			if len(validTokenBytes) == 0 || subtle.ConstantTimeCompare([]byte(token), validTokenBytes) != 1 {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}

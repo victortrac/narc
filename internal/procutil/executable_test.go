@@ -89,3 +89,18 @@ func TestResolveExecutableStrictCurrentProcess(t *testing.T) {
 		t.Fatal("ResolveExecutableStrict(self) returned empty path")
 	}
 }
+
+func TestLookupCommPath(t *testing.T) {
+	got := lookupCommPath("  sh ", func(name string) (string, error) {
+		if name != "sh" {
+			t.Fatalf("lookup name = %q, want sh", name)
+		}
+		return "/bin/sh", nil
+	})
+	if got != "/bin/sh" {
+		t.Fatalf("lookupCommPath() = %q, want /bin/sh", got)
+	}
+	if empty := LookupCommPath("   "); empty != "" {
+		t.Fatalf("LookupCommPath(blank) = %q, want empty", empty)
+	}
+}

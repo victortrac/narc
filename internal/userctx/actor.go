@@ -1,14 +1,16 @@
 package userctx
 
 import (
-	"fmt"
 	"os/user"
 	"strconv"
 	"sync"
 	"time"
 )
 
-const actorCacheTTL = 5 * time.Minute
+const (
+	actorCacheTTL        = 5 * time.Minute
+	maxActorCacheEntries = 4096
+)
 
 // Actor describes the user identity attached to a process.
 type Actor struct {
@@ -57,11 +59,14 @@ func (c *actorTTLCache) getOrLookup(uid uint32, now time.Time, lookupID func(str
 	if c.entries == nil {
 		c.entries = make(map[uint32]cachedActor)
 	}
-	if len(c.entries) >= 4096 {
+	if len(c.entries) >= maxActorCacheEntries {
 		for k, v := range c.entries {
 			if !now.Before(v.expiresAt) {
 				delete(c.entries, k)
 			}
+		}
+		if len(c.entries) >= maxActorCacheEntries {
+			clear(c.entries)
 		}
 	}
 	c.entries[uid] = cachedActor{
@@ -90,7 +95,7 @@ func actorForUIDWith(uid uint32, lookupID func(string) (*user.User, error)) Acto
 		return actor
 	}
 
-	if u, err := lookupID(fmt.Sprintf("%d", uid)); err == nil {
+	if u, err := lookupID(actor.Username); err == nil {
 		if u.Username != "" {
 			actor.Username = u.Username
 		}

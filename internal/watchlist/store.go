@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,11 +23,14 @@ var defaultWatchlistYAML []byte
 
 // Store provides thread-safe access to a watchlist persisted as a YAML file.
 type Store struct {
-	mu           sync.RWMutex
-	path         string
-	wl           Watchlist
-	lastDiskHash [32]byte
-	hasDiskHash  bool
+	mu            sync.RWMutex
+	path          string
+	wl            Watchlist
+	idx           storeIndex
+	lastDiskHash  [32]byte
+	hasDiskHash   bool
+	cachedYAML    string
+	hasCachedYAML bool
 }
 
 // NewStore loads a watchlist from the given YAML file path. If the file does
@@ -48,6 +52,7 @@ func NewStore(path string) (*Store, error) {
 		if err := s.writeLocked(); err != nil {
 			return nil, err
 		}
+		s.rebuildIndexLocked()
 		return s, nil
 	}
 
@@ -62,6 +67,7 @@ func NewStore(path string) (*Store, error) {
 		s.lastDiskHash = sha256.Sum256(data)
 		s.hasDiskHash = true
 	}
+	s.rebuildIndexLocked()
 
 	return s, nil
 }
@@ -76,13 +82,50 @@ func (s *Store) Get() Watchlist {
 // GetText returns the current watchlist serialised as a YAML string.
 func (s *Store) GetText() (string, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	if s.hasCachedYAML {
+		text := s.cachedYAML
+		s.mu.RUnlock()
+		return text, nil
+	}
+	s.mu.RUnlock()
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hasCachedYAML {
+		return s.cachedYAML, nil
+	}
 	data, err := yaml.Marshal(&s.wl)
 	if err != nil {
 		return "", fmt.Errorf("marshal watchlist: %w", err)
 	}
-	return string(data), nil
+	s.cachedYAML = string(data)
+	s.hasCachedYAML = true
+	return s.cachedYAML, nil
+}
+
+// Snapshot atomically returns a deep copy of the current watchlist along with
+// its marshaled YAML representation, reusing cached YAML bytes when unmodified.
+func (s *Store) Snapshot() (Watchlist, string, error) {
+	s.mu.RLock()
+	if s.hasCachedYAML {
+		wl := s.copyLocked()
+		text := s.cachedYAML
+		s.mu.RUnlock()
+		return wl, text, nil
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasCachedYAML {
+		data, err := yaml.Marshal(&s.wl)
+		if err != nil {
+			return Watchlist{}, "", fmt.Errorf("marshal watchlist: %w", err)
+		}
+		s.cachedYAML = string(data)
+		s.hasCachedYAML = true
+	}
+	return s.copyLocked(), s.cachedYAML, nil
 }
 
 // Save replaces the in-memory watchlist and persists it to disk.
@@ -97,6 +140,8 @@ func (s *Store) Save(wl Watchlist) error {
 	prev := s.copyLocked()
 	prevHash := s.lastDiskHash
 	prevHasHash := s.hasDiskHash
+	prevYAML := s.cachedYAML
+	prevHasYAML := s.hasCachedYAML
 
 	s.wl = copyWatchlist(wl)
 	assignMissingIDs(&s.wl)
@@ -104,8 +149,11 @@ func (s *Store) Save(wl Watchlist) error {
 		s.wl = prev
 		s.lastDiskHash = prevHash
 		s.hasDiskHash = prevHasHash
+		s.cachedYAML = prevYAML
+		s.hasCachedYAML = prevHasYAML
 		return err
 	}
+	s.rebuildIndexLocked()
 	return nil
 }
 
@@ -135,6 +183,8 @@ func (s *Store) SaveText(text string) error {
 	prev := s.copyLocked()
 	prevHash := s.lastDiskHash
 	prevHasHash := s.hasDiskHash
+	prevYAML := s.cachedYAML
+	prevHasYAML := s.hasCachedYAML
 
 	s.wl = wl
 	assignMissingIDs(&s.wl)
@@ -142,8 +192,11 @@ func (s *Store) SaveText(text string) error {
 		s.wl = prev
 		s.lastDiskHash = prevHash
 		s.hasDiskHash = prevHasHash
+		s.cachedYAML = prevYAML
+		s.hasCachedYAML = prevHasYAML
 		return err
 	}
+	s.rebuildIndexLocked()
 	return nil
 }
 
@@ -167,6 +220,8 @@ func (s *Store) Reload() error {
 	prev := s.copyLocked()
 	prevHash := s.lastDiskHash
 	prevHasHash := s.hasDiskHash
+	prevYAML := s.cachedYAML
+	prevHasYAML := s.hasCachedYAML
 
 	s.wl = wl
 	if assignMissingIDs(&s.wl) {
@@ -174,23 +229,26 @@ func (s *Store) Reload() error {
 			s.wl = prev
 			s.lastDiskHash = prevHash
 			s.hasDiskHash = prevHasHash
+			s.cachedYAML = prevYAML
+			s.hasCachedYAML = prevHasYAML
 			return writeErr
 		}
+		s.rebuildIndexLocked()
 		return nil
 	}
 	if err == nil {
 		s.lastDiskHash = sha256.Sum256(data)
 		s.hasDiskHash = true
 	}
+	s.cachedYAML = ""
+	s.hasCachedYAML = false
+	s.rebuildIndexLocked()
 	return nil
 }
 
 // HasChangedOnDisk reports whether the watchlist file on disk differs from
 // the last contents written or loaded by this Store.
 func (s *Store) HasChangedOnDisk() (bool, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
 	data, err := os.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -198,10 +256,17 @@ func (s *Store) HasChangedOnDisk() (bool, error) {
 		}
 		return false, fmt.Errorf("read watchlist: %w", err)
 	}
-	if !s.hasDiskHash {
+	sum := sha256.Sum256(data)
+
+	s.mu.RLock()
+	hasHash := s.hasDiskHash
+	lastHash := s.lastDiskHash
+	s.mu.RUnlock()
+
+	if !hasHash {
 		return true, nil
 	}
-	return sha256.Sum256(data) != s.lastDiskHash, nil
+	return sum != lastHash, nil
 }
 
 // DefaultWatchlist returns a watchlist loaded from the embedded
@@ -334,6 +399,8 @@ func (s *Store) writeLocked() error {
 	}
 	s.lastDiskHash = sha256.Sum256(data)
 	s.hasDiskHash = true
+	s.cachedYAML = string(data)
+	s.hasCachedYAML = true
 	return nil
 }
 
@@ -398,6 +465,8 @@ func (s *Store) AddEntry(section string, entry WatchlistEntry) (WatchlistEntry, 
 	prev := s.copyLocked()
 	prevHash := s.lastDiskHash
 	prevHasHash := s.hasDiskHash
+	prevYAML := s.cachedYAML
+	prevHasYAML := s.hasCachedYAML
 
 	cloned := copyEntry(entry)
 	used := collectUsedIDs(&s.wl)
@@ -420,8 +489,11 @@ func (s *Store) AddEntry(section string, entry WatchlistEntry) (WatchlistEntry, 
 		s.wl = prev
 		s.lastDiskHash = prevHash
 		s.hasDiskHash = prevHasHash
+		s.cachedYAML = prevYAML
+		s.hasCachedYAML = prevHasYAML
 		return WatchlistEntry{}, err
 	}
+	s.rebuildIndexLocked()
 	return copyEntry(cloned), nil
 }
 
@@ -435,22 +507,34 @@ func (s *Store) RemoveEntry(section, entryID string) error {
 		return errInvalidSection
 	}
 
+	targetIdx := -1
+	for i, e := range *entries {
+		if e.ID == entryID {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return fmt.Errorf("entry %s not found in section %s", entryID, section)
+	}
+
 	prev := s.copyLocked()
 	prevHash := s.lastDiskHash
 	prevHasHash := s.hasDiskHash
+	prevYAML := s.cachedYAML
+	prevHasYAML := s.hasCachedYAML
 
-	updated, ok := removeEntryFromSlice(*entries, entryID)
-	if !ok {
-		return fmt.Errorf("entry %s not found in section %s", entryID, section)
-	}
-	*entries = updated
+	*entries = append((*entries)[:targetIdx], (*entries)[targetIdx+1:]...)
 
 	if err := s.writeLocked(); err != nil {
 		s.wl = prev
 		s.lastDiskHash = prevHash
 		s.hasDiskHash = prevHasHash
+		s.cachedYAML = prevYAML
+		s.hasCachedYAML = prevHasYAML
 		return err
 	}
+	s.rebuildIndexLocked()
 	return nil
 }
 
@@ -471,11 +555,6 @@ func (s *Store) AddRule(section, entryID string, rule Rule) (Rule, error) {
 		return Rule{}, errInvalidSection
 	}
 
-	cloned := cloneRule(rule)
-	if cloned.Order < 0 {
-		cloned.Order = 0
-	}
-
 	for i := range *entries {
 		if (*entries)[i].ID != entryID {
 			continue
@@ -484,56 +563,65 @@ func (s *Store) AddRule(section, entryID string, rule Rule) (Rule, error) {
 		prev := s.copyLocked()
 		prevHash := s.lastDiskHash
 		prevHasHash := s.hasDiskHash
+		prevYAML := s.cachedYAML
+		prevHasYAML := s.hasCachedYAML
 
-		// Compute maxOrder across all existing rules in this entry first.
-		maxOrder := 0
-		for j := range (*entries)[i].Rules {
-			if ord := effectiveRuleOrder((*entries)[i].Rules[j].Order); ord > maxOrder {
-				maxOrder = ord
-			}
-		}
-
-		// Check for an existing rule that covers the same scope.
-		for j := range (*entries)[i].Rules {
-			existing := &(*entries)[i].Rules[j]
-			if rulesOverlap(section, existing, &cloned) {
-				existing.Decision = cloned.Decision
-				existing.Expires = cloned.Expires
-				existing.NoTaint = cloned.NoTaint
-				existing.Enabled = cloned.Enabled
-				if cloned.Order > 0 {
-					existing.Order = cloned.Order
-				} else if maxOrder > 0 {
-					existing.Order = maxOrder + 1
-				}
-				if err := s.writeLocked(); err != nil {
-					s.wl = prev
-					s.lastDiskHash = prevHash
-					s.hasDiskHash = prevHasHash
-					return Rule{}, err
-				}
-				return cloneRule(*existing), nil
-			}
-		}
-
-		if cloned.ID == "" {
-			used := collectUsedIDs(&s.wl)
-			cloned.ID = nextUniqueID(used)
-		}
-		if cloned.Order == 0 && maxOrder > 0 {
-			cloned.Order = maxOrder + 1
-		}
-		(*entries)[i].Rules = append((*entries)[i].Rules, cloned)
+		applied := s.addRuleToEntryLocked(section, &(*entries)[i], rule)
 		if err := s.writeLocked(); err != nil {
 			s.wl = prev
 			s.lastDiskHash = prevHash
 			s.hasDiskHash = prevHasHash
+			s.cachedYAML = prevYAML
+			s.hasCachedYAML = prevHasYAML
 			return Rule{}, err
 		}
-		return cloneRule(cloned), nil
+		s.rebuildIndexLocked()
+		return cloneRule(applied), nil
 	}
 
 	return Rule{}, fmt.Errorf("entry %s not found in section %s", entryID, section)
+}
+
+func (s *Store) addRuleToEntryLocked(section string, entry *WatchlistEntry, rule Rule) Rule {
+	cloned := cloneRule(rule)
+	if cloned.Order < 0 {
+		cloned.Order = 0
+	}
+
+	// Compute maxOrder across all existing rules in this entry first.
+	maxOrder := 0
+	for j := range entry.Rules {
+		if ord := effectiveRuleOrder(entry.Rules[j].Order); ord > maxOrder {
+			maxOrder = ord
+		}
+	}
+
+	// Check for an existing rule that covers the same scope.
+	for j := range entry.Rules {
+		existing := &entry.Rules[j]
+		if rulesOverlap(section, existing, &cloned) {
+			existing.Decision = cloned.Decision
+			existing.Expires = cloned.Expires
+			existing.NoTaint = cloned.NoTaint
+			existing.Enabled = cloned.Enabled
+			if cloned.Order > 0 {
+				existing.Order = cloned.Order
+			} else if maxOrder > 0 {
+				existing.Order = maxOrder + 1
+			}
+			return *existing
+		}
+	}
+
+	if cloned.ID == "" {
+		used := collectUsedIDs(&s.wl)
+		cloned.ID = nextUniqueID(used)
+	}
+	if cloned.Order == 0 && maxOrder > 0 {
+		cloned.Order = maxOrder + 1
+	}
+	entry.Rules = append(entry.Rules, cloned)
+	return cloned
 }
 
 // rulesOverlap reports whether two rules on the same entry cover the same scope.
@@ -560,26 +648,37 @@ func (s *Store) UpdateRule(ruleID string, updated Rule) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	slicePtr, entryIdx, ruleIdx := s.findRuleLocationLocked(ruleID)
+	if slicePtr == nil {
+		return fmt.Errorf("rule %s not found", ruleID)
+	}
+
 	prev := s.copyLocked()
 	prevHash := s.lastDiskHash
 	prevHasHash := s.hasDiskHash
+	prevYAML := s.cachedYAML
+	prevHasYAML := s.hasCachedYAML
 
-	cloned := cloneRule(updated)
-	cloned.ID = ruleID // preserve original ID
-
-	if updateRuleInSlice(&s.wl.Files, ruleID, cloned) ||
-		updateRuleInSlice(&s.wl.Network, ruleID, cloned) ||
-		updateRuleInSlice(&s.wl.Executables, ruleID, cloned) {
-		if err := s.writeLocked(); err != nil {
-			s.wl = prev
-			s.lastDiskHash = prevHash
-			s.hasDiskHash = prevHasHash
-			return err
-		}
-		return nil
+	existing := (*slicePtr)[entryIdx].Rules[ruleIdx]
+	next := cloneRule(updated)
+	next.ID = ruleID // preserve original ID
+	if next.Order == 0 {
+		next.Order = existing.Order
+	} else if next.Order < 0 {
+		next.Order = 0
 	}
+	(*slicePtr)[entryIdx].Rules[ruleIdx] = next
 
-	return fmt.Errorf("rule %s not found", ruleID)
+	if err := s.writeLocked(); err != nil {
+		s.wl = prev
+		s.lastDiskHash = prevHash
+		s.hasDiskHash = prevHasHash
+		s.cachedYAML = prevYAML
+		s.hasCachedYAML = prevHasYAML
+		return err
+	}
+	s.rebuildIndexLocked()
+	return nil
 }
 
 // ReorderRules sets the Order field on rules within a specific entry based on
@@ -602,6 +701,8 @@ func (s *Store) ReorderRules(section, entryID string, ruleIDs []string) error {
 		prev := s.copyLocked()
 		prevHash := s.lastDiskHash
 		prevHasHash := s.hasDiskHash
+		prevYAML := s.cachedYAML
+		prevHasYAML := s.hasCachedYAML
 
 		// Reorder the slice to match ruleIDs order, then assign Order values.
 		rules := (*entries)[i].Rules
@@ -639,8 +740,11 @@ func (s *Store) ReorderRules(section, entryID string, ruleIDs []string) error {
 			s.wl = prev
 			s.lastDiskHash = prevHash
 			s.hasDiskHash = prevHasHash
+			s.cachedYAML = prevYAML
+			s.hasCachedYAML = prevHasYAML
 			return err
 		}
+		s.rebuildIndexLocked()
 		return nil
 	}
 
@@ -652,23 +756,30 @@ func (s *Store) RemoveRule(ruleID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	slicePtr, entryIdx, ruleIdx := s.findRuleLocationLocked(ruleID)
+	if slicePtr == nil {
+		return fmt.Errorf("rule %s not found", ruleID)
+	}
+
 	prev := s.copyLocked()
 	prevHash := s.lastDiskHash
 	prevHasHash := s.hasDiskHash
+	prevYAML := s.cachedYAML
+	prevHasYAML := s.hasCachedYAML
 
-	if removeRuleFromSlice(&s.wl.Files, ruleID) ||
-		removeRuleFromSlice(&s.wl.Network, ruleID) ||
-		removeRuleFromSlice(&s.wl.Executables, ruleID) {
-		if err := s.writeLocked(); err != nil {
-			s.wl = prev
-			s.lastDiskHash = prevHash
-			s.hasDiskHash = prevHasHash
-			return err
-		}
-		return nil
+	rules := (*slicePtr)[entryIdx].Rules
+	(*slicePtr)[entryIdx].Rules = append(rules[:ruleIdx], rules[ruleIdx+1:]...)
+
+	if err := s.writeLocked(); err != nil {
+		s.wl = prev
+		s.lastDiskHash = prevHash
+		s.hasDiskHash = prevHasHash
+		s.cachedYAML = prevYAML
+		s.hasCachedYAML = prevHasYAML
+		return err
 	}
-
-	return fmt.Errorf("rule %s not found", ruleID)
+	s.rebuildIndexLocked()
+	return nil
 }
 
 // FindOrCreateEntry finds an existing entry by path/destination match, or creates
@@ -695,6 +806,8 @@ func (s *Store) FindOrCreateEntry(section, path, destination string) (WatchlistE
 	prev := s.copyLocked()
 	prevHash := s.lastDiskHash
 	prevHasHash := s.hasDiskHash
+	prevYAML := s.cachedYAML
+	prevHasYAML := s.hasCachedYAML
 
 	used := collectUsedIDs(&s.wl)
 	entry := WatchlistEntry{
@@ -708,59 +821,409 @@ func (s *Store) FindOrCreateEntry(section, path, destination string) (WatchlistE
 		s.wl = prev
 		s.lastDiskHash = prevHash
 		s.hasDiskHash = prevHasHash
+		s.cachedYAML = prevYAML
+		s.hasCachedYAML = prevHasYAML
 		return WatchlistEntry{}, false, err
 	}
+	s.rebuildIndexLocked()
 	return copyEntry(entry), true, nil
 }
 
-func removeEntryFromSlice(entries []WatchlistEntry, id string) ([]WatchlistEntry, bool) {
-	for i, e := range entries {
-		if e.ID == id {
-			return append(entries[:i], entries[i+1:]...), true
+// FindOrCreateEntryAndAddRule atomically finds or creates an entry in section
+// and adds/updates rule on it in a single lock acquisition and single disk write.
+// Returns (entry, rule, entryCreated, error).
+func (s *Store) FindOrCreateEntryAndAddRule(section, path, destination string, rule Rule) (WatchlistEntry, Rule, bool, error) {
+	if err := validateRule(rule); err != nil {
+		return WatchlistEntry{}, Rule{}, false, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entries := s.sectionEntries(section)
+	if entries == nil {
+		return WatchlistEntry{}, Rule{}, false, errInvalidSection
+	}
+
+	prev := s.copyLocked()
+	prevHash := s.lastDiskHash
+	prevHasHash := s.hasDiskHash
+	prevYAML := s.cachedYAML
+	prevHasYAML := s.hasCachedYAML
+
+	entryIdx := -1
+	for i, e := range *entries {
+		if path != "" && e.Path == path {
+			entryIdx = i
+			break
+		}
+		if destination != "" && e.Destination == destination {
+			entryIdx = i
+			break
 		}
 	}
-	return entries, false
+
+	created := false
+	if entryIdx < 0 {
+		used := collectUsedIDs(&s.wl)
+		entry := WatchlistEntry{
+			ID:          nextUniqueID(used),
+			Path:        path,
+			Destination: destination,
+		}
+		*entries = append(*entries, entry)
+		entryIdx = len(*entries) - 1
+		created = true
+	}
+
+	applied := s.addRuleToEntryLocked(section, &(*entries)[entryIdx], rule)
+	if err := s.writeLocked(); err != nil {
+		s.wl = prev
+		s.lastDiskHash = prevHash
+		s.hasDiskHash = prevHasHash
+		s.cachedYAML = prevYAML
+		s.hasCachedYAML = prevHasYAML
+		return WatchlistEntry{}, Rule{}, false, err
+	}
+	s.rebuildIndexLocked()
+	return copyEntry((*entries)[entryIdx]), cloneRule(applied), created, nil
 }
 
-func updateRuleInSlice(entries *[]WatchlistEntry, ruleID string, updated Rule) bool {
-	for i := range *entries {
-		for j := range (*entries)[i].Rules {
-			if (*entries)[i].Rules[j].ID == ruleID {
-				existing := (*entries)[i].Rules[j]
-				next := cloneRule(updated)
-				next.ID = ruleID
-				if next.Order == 0 {
-					next.Order = existing.Order
-				} else if next.Order < 0 {
-					next.Order = 0
+func (s *Store) findRuleLocationLocked(ruleID string) (*[]WatchlistEntry, int, int) {
+	for _, entries := range []*[]WatchlistEntry{&s.wl.Files, &s.wl.Network, &s.wl.Executables} {
+		for i := range *entries {
+			for j := range (*entries)[i].Rules {
+				if (*entries)[i].Rules[j].ID == ruleID {
+					return entries, i, j
 				}
-				(*entries)[i].Rules[j] = next
+			}
+		}
+	}
+	return nil, -1, -1
+}
+
+type compiledPathPattern struct {
+	raw           string
+	clean         string
+	slashClean    string
+	resolved      string
+	slashResolved string
+	isWildcardAll bool
+	isGlob        bool
+	spec          patternSpecificity
+}
+
+type compiledNetworkPattern struct {
+	host       string
+	port       uint16
+	valid      bool
+	isWildcard bool
+	isGlob     bool
+	isIP       bool
+	spec       patternSpecificity
+}
+
+type compiledFileEntry struct {
+	pat       compiledPathPattern
+	ruleExecs []compiledPathPattern
+}
+
+type compiledNetEntry struct {
+	pat       compiledNetworkPattern
+	ruleExecs []compiledPathPattern
+}
+
+type compiledExeEntry struct {
+	pat          compiledPathPattern
+	ruleResPaths []compiledPathPattern
+	ruleResNets  []compiledNetworkPattern
+}
+
+type storeIndex struct {
+	fileEntries        []compiledFileEntry
+	fileExact          map[string][]int
+	fileGlobs          []int
+	fileWithRulesExact map[string][]int
+	fileWithRulesGlobs []int
+
+	netEntries        []compiledNetEntry
+	netExact          map[string][]int
+	netGlobs          []int
+	netWithRulesExact map[string][]int
+	netWithRulesGlobs []int
+
+	exeEntries        []compiledExeEntry
+	exeWithRulesExact map[string][]int
+	exeWithRulesGlobs []int
+}
+
+type lookupPath struct {
+	raw           string
+	clean         string
+	slashClean    string
+	evalDone      bool
+	hasResolved   bool
+	resolved      string
+	slashResolved string
+}
+
+func newLookupPath(raw, home string) lookupPath {
+	if raw == "" {
+		return lookupPath{}
+	}
+	clean := filepath.Clean(expandTildePathWithHome(raw, home))
+	return lookupPath{
+		raw:        raw,
+		clean:      clean,
+		slashClean: filepath.ToSlash(clean),
+	}
+}
+
+func (lp *lookupPath) ensureResolved() {
+	if lp.evalDone || lp.clean == "" {
+		return
+	}
+	lp.evalDone = true
+	if filepath.IsAbs(lp.clean) {
+		if rv, err := filepath.EvalSymlinks(lp.clean); err == nil {
+			rv = filepath.Clean(rv)
+			if rv != lp.clean {
+				lp.resolved = rv
+				lp.slashResolved = filepath.ToSlash(rv)
+				lp.hasResolved = true
+			}
+		}
+	}
+}
+
+func compilePathPattern(pattern, home string) compiledPathPattern {
+	if pattern == "" {
+		return compiledPathPattern{}
+	}
+	if pattern == "*" || pattern == "**" {
+		return compiledPathPattern{
+			raw:           pattern,
+			clean:         pattern,
+			slashClean:    pattern,
+			isWildcardAll: true,
+			isGlob:        true,
+			spec:          patternSpecificity{class: 0, staticLen: 0},
+		}
+	}
+	clean := filepath.Clean(expandTildePathWithHome(pattern, home))
+	slashClean := filepath.ToSlash(clean)
+	isGlob := strings.ContainsAny(clean, "*?[{")
+	cp := compiledPathPattern{
+		raw:        pattern,
+		clean:      clean,
+		slashClean: slashClean,
+		isGlob:     isGlob,
+		spec:       pathPatternSpecificityFromSlash(slashClean, isGlob),
+	}
+	if rp, ok := canonicalizePatternBestEffort(clean); ok {
+		cp.resolved = rp
+		cp.slashResolved = filepath.ToSlash(rp)
+	}
+	return cp
+}
+
+func (p *compiledPathPattern) matches(val *lookupPath) bool {
+	if p.raw == "" || val.clean == "" {
+		return false
+	}
+	if p.isWildcardAll {
+		return true
+	}
+	if !p.isGlob {
+		if p.clean == val.clean {
+			return true
+		}
+		if p.resolved != "" && p.resolved == val.clean {
+			return true
+		}
+		val.ensureResolved()
+		if val.hasResolved {
+			if p.clean == val.resolved {
 				return true
 			}
+			if p.resolved != "" && p.resolved == val.resolved {
+				return true
+			}
+		}
+		return false
+	}
+	if matchSlashGlob(p.slashClean, val.slashClean) {
+		return true
+	}
+	if p.slashResolved != "" && matchSlashGlob(p.slashResolved, val.slashClean) {
+		return true
+	}
+	val.ensureResolved()
+	if val.hasResolved {
+		if matchSlashGlob(p.slashClean, val.slashResolved) {
+			return true
+		}
+		if p.slashResolved != "" && matchSlashGlob(p.slashResolved, val.slashResolved) {
+			return true
 		}
 	}
 	return false
 }
 
-func removeRuleFromSlice(entries *[]WatchlistEntry, ruleID string) bool {
-	for i := range *entries {
-		for j, r := range (*entries)[i].Rules {
-			if r.ID == ruleID {
-				(*entries)[i].Rules = append((*entries)[i].Rules[:j], (*entries)[i].Rules[j+1:]...)
-				return true
+func matchSlashGlob(slashPattern, slashValue string) bool {
+	if slashPattern == slashValue {
+		return true
+	}
+	matched, err := doublestar.Match(slashPattern, slashValue)
+	return err == nil && matched
+}
+
+func compileNetworkPattern(pattern string) compiledNetworkPattern {
+	host, port, ok := ParseNetworkResource(pattern)
+	if !ok {
+		return compiledNetworkPattern{}
+	}
+	isWildcard := host == "*" || host == "**"
+	isIP := !isWildcard && net.ParseIP(host) != nil
+	isGlob := !isWildcard && !isIP && strings.ContainsAny(host, "*?[{")
+	return compiledNetworkPattern{
+		host:       host,
+		port:       port,
+		valid:      true,
+		isWildcard: isWildcard,
+		isGlob:     isGlob,
+		isIP:       isIP,
+		spec:       networkPatternSpecificityFromParsed(host, port),
+	}
+}
+
+func (p *compiledNetworkPattern) matches(valHost string, valPort uint16) bool {
+	if !p.valid {
+		return false
+	}
+	if p.port != 0 && p.port != valPort {
+		return false
+	}
+	if p.isWildcard || p.host == valHost {
+		return true
+	}
+	if p.isIP || !p.isGlob {
+		return false
+	}
+	matched, err := doublestar.Match(p.host, valHost)
+	return err == nil && matched
+}
+
+func addPathIndex(exactMap map[string][]int, globList *[]int, idx int, pat *compiledPathPattern) {
+	if pat.raw == "" {
+		return
+	}
+	if pat.isGlob {
+		*globList = append(*globList, idx)
+		return
+	}
+	exactMap[pat.clean] = append(exactMap[pat.clean], idx)
+	if pat.resolved != "" && pat.resolved != pat.clean {
+		exactMap[pat.resolved] = append(exactMap[pat.resolved], idx)
+	}
+}
+
+func addNetIndex(exactMap map[string][]int, globList *[]int, idx int, pat *compiledNetworkPattern) {
+	if !pat.valid {
+		return
+	}
+	if pat.isWildcard || pat.isGlob {
+		*globList = append(*globList, idx)
+		return
+	}
+	exactMap[pat.host] = append(exactMap[pat.host], idx)
+}
+
+func (s *Store) rebuildIndexLocked() {
+	home := userctx.RealHomeDir()
+	idx := storeIndex{
+		fileEntries:        make([]compiledFileEntry, len(s.wl.Files)),
+		fileExact:          make(map[string][]int, len(s.wl.Files)),
+		fileWithRulesExact: make(map[string][]int),
+		netEntries:         make([]compiledNetEntry, len(s.wl.Network)),
+		netExact:           make(map[string][]int, len(s.wl.Network)),
+		netWithRulesExact:  make(map[string][]int),
+		exeEntries:         make([]compiledExeEntry, len(s.wl.Executables)),
+		exeWithRulesExact:  make(map[string][]int),
+	}
+
+	for i, entry := range s.wl.Files {
+		pat := compilePathPattern(entry.Path, home)
+		var ruleExecs []compiledPathPattern
+		if len(entry.Rules) > 0 {
+			ruleExecs = make([]compiledPathPattern, len(entry.Rules))
+			for j, r := range entry.Rules {
+				ruleExecs[j] = compilePathPattern(r.Executable, home)
 			}
+			addPathIndex(idx.fileWithRulesExact, &idx.fileWithRulesGlobs, i, &pat)
+		}
+		idx.fileEntries[i] = compiledFileEntry{pat: pat, ruleExecs: ruleExecs}
+		addPathIndex(idx.fileExact, &idx.fileGlobs, i, &pat)
+	}
+
+	for i, entry := range s.wl.Network {
+		pat := compileNetworkPattern(entry.Destination)
+		var ruleExecs []compiledPathPattern
+		if len(entry.Rules) > 0 {
+			ruleExecs = make([]compiledPathPattern, len(entry.Rules))
+			for j, r := range entry.Rules {
+				ruleExecs[j] = compilePathPattern(r.Executable, home)
+			}
+			addNetIndex(idx.netWithRulesExact, &idx.netWithRulesGlobs, i, &pat)
+		}
+		idx.netEntries[i] = compiledNetEntry{pat: pat, ruleExecs: ruleExecs}
+		addNetIndex(idx.netExact, &idx.netGlobs, i, &pat)
+	}
+
+	for i, entry := range s.wl.Executables {
+		pat := compilePathPattern(entry.Path, home)
+		var ruleResPaths []compiledPathPattern
+		var ruleResNets []compiledNetworkPattern
+		if len(entry.Rules) > 0 {
+			ruleResPaths = make([]compiledPathPattern, len(entry.Rules))
+			ruleResNets = make([]compiledNetworkPattern, len(entry.Rules))
+			for j, r := range entry.Rules {
+				if r.Type == "network" {
+					ruleResNets[j] = compileNetworkPattern(r.Resource)
+				} else if r.Type == "file" {
+					ruleResPaths[j] = compilePathPattern(r.Resource, home)
+				}
+			}
+			addPathIndex(idx.exeWithRulesExact, &idx.exeWithRulesGlobs, i, &pat)
+		}
+		idx.exeEntries[i] = compiledExeEntry{
+			pat:          pat,
+			ruleResPaths: ruleResPaths,
+			ruleResNets:  ruleResNets,
 		}
 	}
-	return false
+
+	s.idx = idx
 }
 
 // HasNetworkEntry reports whether the watchlist contains a network entry for the
 // given destination (e.g. "github.com:443").
 func (s *Store) HasNetworkEntry(destination string) bool {
+	valHost, valPort, ok := ParseNetworkResource(destination)
+	if !ok {
+		return false
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, entry := range s.wl.Network {
-		if MatchesNetworkResource(entry.Destination, destination) {
+
+	for _, idx := range s.idx.netExact[valHost] {
+		if s.idx.netEntries[idx].pat.matches(valHost, valPort) {
+			return true
+		}
+	}
+	for _, idx := range s.idx.netGlobs {
+		if s.idx.netEntries[idx].pat.matches(valHost, valPort) {
 			return true
 		}
 	}
@@ -769,10 +1232,29 @@ func (s *Store) HasNetworkEntry(destination string) bool {
 
 // HasFileEntry reports whether the watchlist contains a file entry matching the path.
 func (s *Store) HasFileEntry(path string) bool {
+	if path == "" {
+		return false
+	}
+	home := ""
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home = userctx.RealHomeDir()
+	}
+	val := newLookupPath(path, home)
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, entry := range s.wl.Files {
-		if globMatchPath(entry.Path, path) {
+
+	if len(s.idx.fileExact[val.clean]) > 0 {
+		return true
+	}
+	if len(s.idx.fileExact) > 0 {
+		val.ensureResolved()
+		if val.hasResolved && len(s.idx.fileExact[val.resolved]) > 0 {
+			return true
+		}
+	}
+	for _, idx := range s.idx.fileGlobs {
+		if s.idx.fileEntries[idx].pat.matches(&val) {
 			return true
 		}
 	}
@@ -791,12 +1273,26 @@ func (a patternSpecificity) atLeastAsSpecificAs(b patternSpecificity) bool {
 	return a.staticLen >= b.staticLen
 }
 
+func betterSpec(a patternSpecificity, aIdx int, b patternSpecificity, bIdx int) bool {
+	if a.class != b.class {
+		return a.class > b.class
+	}
+	if a.staticLen != b.staticLen {
+		return a.staticLen > b.staticLen
+	}
+	return aIdx >= bIdx
+}
+
 func pathPatternSpecificity(pattern string) patternSpecificity {
 	p := filepath.ToSlash(filepath.Clean(expandTildePath(pattern)))
+	return pathPatternSpecificityFromSlash(p, strings.ContainsAny(p, "*?[{"))
+}
+
+func pathPatternSpecificityFromSlash(p string, isGlob bool) patternSpecificity {
 	if p == "*" || p == "**" || p == "/**" {
 		return patternSpecificity{class: 0, staticLen: 0}
 	}
-	if !strings.ContainsAny(p, "*?[{") {
+	if !isGlob {
 		return patternSpecificity{class: 3, staticLen: len(p)}
 	}
 	staticLen := 0
@@ -818,6 +1314,10 @@ func networkPatternSpecificity(pattern string) patternSpecificity {
 	if !ok {
 		return patternSpecificity{class: 0, staticLen: 0}
 	}
+	return networkPatternSpecificityFromParsed(host, port)
+}
+
+func networkPatternSpecificityFromParsed(host string, port uint16) patternSpecificity {
 	if host == "*" || host == "**" {
 		if port != 0 {
 			return patternSpecificity{class: 1, staticLen: 1}
@@ -856,99 +1356,165 @@ func pickEntryWinningRule(rules []Rule) (Rule, bool) {
 // specific entries taking precedence within a section and executable-centric
 // entries evaluated after resource-centric entries.
 func (s *Store) LookupRule(executable, resourceType, resourceValue string) (Rule, bool) {
+	home := ""
+	if executable == "~" || strings.HasPrefix(executable, "~/") ||
+		(resourceType == "file" && (resourceValue == "~" || strings.HasPrefix(resourceValue, "~/"))) {
+		home = userctx.RealHomeDir()
+	}
+	execVal := newLookupPath(executable, home)
+
+	var resVal lookupPath
+	var netHost string
+	var netPort uint16
+	var netOK bool
+	if resourceType == "file" {
+		resVal = newLookupPath(resourceValue, home)
+	} else if resourceType == "network" {
+		netHost, netPort, netOK = ParseNetworkResource(resourceValue)
+	}
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	var (
-		hasResWinner  bool
-		resWinner     Rule
-		resWinnerSpec patternSpecificity
+		hasResWinner     bool
+		resWinner        Rule
+		resWinnerSpec    patternSpecificity
+		resWinnerEntryIx int
 	)
 
-	// 1. Evaluate resource-centric entries (files/network)
+	// 1. Evaluate resource-centric entries (files/network) — skipping entries with 0 rules via index.
 	switch resourceType {
 	case "file":
-		for _, entry := range s.wl.Files {
-			if !globMatchPath(entry.Path, resourceValue) {
-				continue
-			}
-			var matched []Rule
-			for _, r := range entry.Rules {
-				if !r.IsEnabled() || r.IsExpired() {
-					continue
+		if resVal.clean != "" && (len(s.idx.fileWithRulesExact) > 0 || len(s.idx.fileWithRulesGlobs) > 0) {
+			evalFileEntry := func(entryIdx int) {
+				entry := s.wl.Files[entryIdx]
+				ce := &s.idx.fileEntries[entryIdx]
+				var matched []Rule
+				for j, r := range entry.Rules {
+					if !r.IsEnabled() || r.IsExpired() {
+						continue
+					}
+					if ce.ruleExecs[j].matches(&execVal) {
+						matched = append(matched, r)
+					}
 				}
-				if globMatchPath(r.Executable, executable) {
-					matched = append(matched, r)
+				if winner, ok := pickEntryWinningRule(matched); ok {
+					spec := ce.pat.spec
+					if !hasResWinner || betterSpec(spec, entryIdx, resWinnerSpec, resWinnerEntryIx) {
+						resWinner = winner
+						resWinnerSpec = spec
+						resWinnerEntryIx = entryIdx
+						hasResWinner = true
+					}
 				}
 			}
-			if winner, ok := pickEntryWinningRule(matched); ok {
-				spec := pathPatternSpecificity(entry.Path)
-				if !hasResWinner || spec.atLeastAsSpecificAs(resWinnerSpec) {
-					resWinner = winner
-					resWinnerSpec = spec
-					hasResWinner = true
+			for _, entryIdx := range s.idx.fileWithRulesExact[resVal.clean] {
+				evalFileEntry(entryIdx)
+			}
+			if len(s.idx.fileWithRulesExact) > 0 {
+				resVal.ensureResolved()
+				if resVal.hasResolved {
+					for _, entryIdx := range s.idx.fileWithRulesExact[resVal.resolved] {
+						evalFileEntry(entryIdx)
+					}
+				}
+			}
+			for _, entryIdx := range s.idx.fileWithRulesGlobs {
+				if s.idx.fileEntries[entryIdx].pat.matches(&resVal) {
+					evalFileEntry(entryIdx)
 				}
 			}
 		}
 	case "network":
-		for _, entry := range s.wl.Network {
-			if !MatchesNetworkResource(entry.Destination, resourceValue) {
-				continue
+		if netOK && (len(s.idx.netWithRulesExact) > 0 || len(s.idx.netWithRulesGlobs) > 0) {
+			evalNetEntry := func(entryIdx int) {
+				entry := s.wl.Network[entryIdx]
+				ce := &s.idx.netEntries[entryIdx]
+				if !ce.pat.matches(netHost, netPort) {
+					return
+				}
+				var matched []Rule
+				for j, r := range entry.Rules {
+					if !r.IsEnabled() || r.IsExpired() {
+						continue
+					}
+					if ce.ruleExecs[j].matches(&execVal) {
+						matched = append(matched, r)
+					}
+				}
+				if winner, ok := pickEntryWinningRule(matched); ok {
+					spec := ce.pat.spec
+					if !hasResWinner || betterSpec(spec, entryIdx, resWinnerSpec, resWinnerEntryIx) {
+						resWinner = winner
+						resWinnerSpec = spec
+						resWinnerEntryIx = entryIdx
+						hasResWinner = true
+					}
+				}
 			}
-			var matched []Rule
-			for _, r := range entry.Rules {
-				if !r.IsEnabled() || r.IsExpired() {
-					continue
-				}
-				if globMatchPath(r.Executable, executable) {
-					matched = append(matched, r)
-				}
+			for _, entryIdx := range s.idx.netWithRulesExact[netHost] {
+				evalNetEntry(entryIdx)
 			}
-			if winner, ok := pickEntryWinningRule(matched); ok {
-				spec := networkPatternSpecificity(entry.Destination)
-				if !hasResWinner || spec.atLeastAsSpecificAs(resWinnerSpec) {
-					resWinner = winner
-					resWinnerSpec = spec
-					hasResWinner = true
-				}
+			for _, entryIdx := range s.idx.netWithRulesGlobs {
+				evalNetEntry(entryIdx)
 			}
 		}
 	}
 
-	// 2. Evaluate executable-centric entries
+	// 2. Evaluate executable-centric entries — skipping entries with 0 rules via index.
 	var (
-		hasExeWinner  bool
-		exeWinner     Rule
-		exeWinnerSpec patternSpecificity
+		hasExeWinner     bool
+		exeWinner        Rule
+		exeWinnerSpec    patternSpecificity
+		exeWinnerEntryIx int
 	)
-	for _, entry := range s.wl.Executables {
-		if !globMatchPath(entry.Path, executable) {
-			continue
-		}
-		var matched []Rule
-		for _, r := range entry.Rules {
-			if !r.IsEnabled() || r.IsExpired() {
-				continue
-			}
-			if r.Type != resourceType {
-				continue
-			}
-			if resourceType == "network" {
-				if MatchesNetworkResource(r.Resource, resourceValue) {
+	if execVal.clean != "" && (len(s.idx.exeWithRulesExact) > 0 || len(s.idx.exeWithRulesGlobs) > 0) {
+		evalExeEntry := func(entryIdx int) {
+			entry := s.wl.Executables[entryIdx]
+			ce := &s.idx.exeEntries[entryIdx]
+			var matched []Rule
+			for j, r := range entry.Rules {
+				if !r.IsEnabled() || r.IsExpired() {
+					continue
+				}
+				if r.Type != resourceType {
+					continue
+				}
+				if resourceType == "network" {
+					if netOK && ce.ruleResNets[j].matches(netHost, netPort) {
+						matched = append(matched, r)
+					}
+					continue
+				}
+				if ce.ruleResPaths[j].matches(&resVal) {
 					matched = append(matched, r)
 				}
-				continue
 			}
-			if globMatchPath(r.Resource, resourceValue) {
-				matched = append(matched, r)
+			if winner, ok := pickEntryWinningRule(matched); ok {
+				spec := ce.pat.spec
+				if !hasExeWinner || betterSpec(spec, entryIdx, exeWinnerSpec, exeWinnerEntryIx) {
+					exeWinner = winner
+					exeWinnerSpec = spec
+					exeWinnerEntryIx = entryIdx
+					hasExeWinner = true
+				}
 			}
 		}
-		if winner, ok := pickEntryWinningRule(matched); ok {
-			spec := pathPatternSpecificity(entry.Path)
-			if !hasExeWinner || spec.atLeastAsSpecificAs(exeWinnerSpec) {
-				exeWinner = winner
-				exeWinnerSpec = spec
-				hasExeWinner = true
+		for _, entryIdx := range s.idx.exeWithRulesExact[execVal.clean] {
+			evalExeEntry(entryIdx)
+		}
+		if len(s.idx.exeWithRulesExact) > 0 {
+			execVal.ensureResolved()
+			if execVal.hasResolved {
+				for _, entryIdx := range s.idx.exeWithRulesExact[execVal.resolved] {
+					evalExeEntry(entryIdx)
+				}
+			}
+		}
+		for _, entryIdx := range s.idx.exeWithRulesGlobs {
+			if s.idx.exeEntries[entryIdx].pat.matches(&execVal) {
+				evalExeEntry(entryIdx)
 			}
 		}
 	}
@@ -973,14 +1539,21 @@ func (s *Store) ShouldSkipTaint(executable, filePath string) bool {
 }
 
 func expandTildePath(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		return expandTildePathWithHome(p, userctx.RealHomeDir())
+	}
+	return p
+}
+
+func expandTildePathWithHome(p, home string) string {
 	if p == "~" {
-		if home := userctx.RealHomeDir(); home != "" {
+		if home != "" {
 			return filepath.Clean(home)
 		}
 		return p
 	}
 	if strings.HasPrefix(p, "~/") {
-		if home := userctx.RealHomeDir(); home != "" {
+		if home != "" {
 			return filepath.Join(home, p[2:])
 		}
 	}
@@ -1021,6 +1594,9 @@ func canonicalizePatternBestEffort(cleanPattern string) (string, bool) {
 func matchCleanPath(cleanPattern, cleanValue string) bool {
 	if cleanPattern == cleanValue {
 		return true
+	}
+	if !strings.ContainsAny(cleanPattern, "*?[{") {
+		return false
 	}
 	matched, err := doublestar.Match(filepath.ToSlash(cleanPattern), filepath.ToSlash(cleanValue))
 	return err == nil && matched

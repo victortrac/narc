@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,15 +25,24 @@ type SilenceRule struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+type ruleTuple struct {
+	executable    string
+	resourceType  string
+	resourceValue string
+}
+
 type Store struct {
-	mu    sync.RWMutex
-	rules map[string]SilenceRule
-	path  string
+	writeMu sync.Mutex
+	mu      sync.RWMutex
+	rules   map[ruleTuple]SilenceRule
+	byID    map[string]ruleTuple
+	path    string
 }
 
 func NewStore(path string) (*Store, error) {
 	s := &Store{
-		rules: make(map[string]SilenceRule),
+		rules: make(map[ruleTuple]SilenceRule),
+		byID:  make(map[string]ruleTuple),
 		path:  path,
 	}
 
@@ -57,11 +65,16 @@ func NewStore(path string) (*Store, error) {
 		}
 		rule.ResourceType = normalized.rtype
 		rule.ResourceValue = normalized.rvalue
-		key := ruleKey(rule.Executable, rule.ResourceType, rule.ResourceValue)
-		if rule.ID == "" {
-			rule.ID = key
+		tuple := ruleTuple{
+			executable:    rule.Executable,
+			resourceType:  rule.ResourceType,
+			resourceValue: rule.ResourceValue,
 		}
-		s.rules[key] = rule
+		if rule.ID == "" {
+			rule.ID = ruleKey(rule.Executable, rule.ResourceType, rule.ResourceValue)
+		}
+		s.rules[tuple] = rule
+		s.byID[rule.ID] = tuple
 	}
 	return s, nil
 }
@@ -72,24 +85,38 @@ func (s *Store) AddExact(executable, resourceType, resourceValue string) (Silenc
 		return SilenceRule{}, errors.New("invalid resource")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	tuple := ruleTuple{
+		executable:    executable,
+		resourceType:  normalized.rtype,
+		resourceValue: normalized.rvalue,
+	}
 
-	key := ruleKey(executable, normalized.rtype, normalized.rvalue)
-	if existing, ok := s.rules[key]; ok {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	s.mu.Lock()
+	if existing, ok := s.rules[tuple]; ok {
+		s.mu.Unlock()
 		return existing, nil
 	}
 
 	rule := SilenceRule{
-		ID:            key,
+		ID:            ruleKey(executable, normalized.rtype, normalized.rvalue),
 		Executable:    executable,
 		ResourceType:  normalized.rtype,
 		ResourceValue: normalized.rvalue,
 		CreatedAt:     time.Now(),
 	}
-	s.rules[key] = rule
-	if err := s.saveLocked(); err != nil {
-		delete(s.rules, key)
+	s.rules[tuple] = rule
+	s.byID[rule.ID] = tuple
+	snapshot := s.sortedRulesLocked()
+	s.mu.Unlock()
+
+	if err := s.saveSnapshot(snapshot); err != nil {
+		s.mu.Lock()
+		delete(s.rules, tuple)
+		delete(s.byID, rule.ID)
+		s.mu.Unlock()
 		return SilenceRule{}, err
 	}
 	return rule, nil
@@ -101,9 +128,15 @@ func (s *Store) IsSilenced(executable, resourceType, resourceValue string) bool 
 		return false
 	}
 
+	tuple := ruleTuple{
+		executable:    executable,
+		resourceType:  normalized.rtype,
+		resourceValue: normalized.rvalue,
+	}
+
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok = s.rules[ruleKey(executable, normalized.rtype, normalized.rvalue)]
+	_, ok = s.rules[tuple]
+	s.mu.RUnlock()
 	return ok
 }
 
@@ -115,41 +148,32 @@ func (s *Store) List() []SilenceRule {
 }
 
 func (s *Store) Remove(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
-	targetKey := ""
-	var prev SilenceRule
-	if r, ok := s.rules[id]; ok {
-		targetKey = id
-		prev = r
-	} else {
-		for k, r := range s.rules {
-			if r.ID == id {
-				targetKey = k
-				prev = r
-				break
-			}
-		}
-	}
-	if targetKey == "" {
+	s.mu.Lock()
+	tuple, ok := s.byID[id]
+	if !ok {
+		s.mu.Unlock()
 		return errors.New("silence rule not found: " + id)
 	}
-	delete(s.rules, targetKey)
-	if err := s.saveLocked(); err != nil {
-		s.rules[targetKey] = prev
+	prev := s.rules[tuple]
+	delete(s.rules, tuple)
+	delete(s.byID, id)
+	snapshot := s.sortedRulesLocked()
+	s.mu.Unlock()
+
+	if err := s.saveSnapshot(snapshot); err != nil {
+		s.mu.Lock()
+		s.rules[tuple] = prev
+		s.byID[id] = tuple
+		s.mu.Unlock()
 		return err
 	}
 	return nil
 }
 
-func (s *Store) saveLocked() error {
-	if err := userctx.EnsureDirOwned(filepath.Dir(s.path), 0700); err != nil {
-		return err
-	}
-
-	rules := s.sortedRulesLocked()
-
+func (s *Store) saveSnapshot(rules []SilenceRule) error {
 	data, err := json.MarshalIndent(rules, "", "  ")
 	if err != nil {
 		return err

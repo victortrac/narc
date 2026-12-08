@@ -48,8 +48,9 @@ type inodeEntryKey struct {
 }
 
 type mountEntry struct {
-	mountPoint string
-	dev        uint32
+	mountPoint          string
+	mountPointWithSlash string
+	dev                 uint32
 }
 
 // Manager resolves glob patterns into concrete inode entries.
@@ -119,6 +120,35 @@ func (m *Manager) SplitPatterns(patterns []string) (fast []string, background []
 // ResolveSinglePath resolves a single concrete file path to its InodeEntry.
 // Returns (entry, true) for existing regular files (following symlinks).
 func (m *Manager) ResolveSinglePath(path string) (InodeEntry, bool) {
+	mounts, mountErr := readMountInfo()
+	return m.resolvePathWithMounts(path, mounts, mountErr)
+}
+
+// ResolvePaths resolves a batch of concrete file paths to deduplicated InodeEntry
+// values while parsing /proc/self/mountinfo only once.
+func (m *Manager) ResolvePaths(paths []string) []InodeEntry {
+	if len(paths) == 0 {
+		return nil
+	}
+	mounts, mountErr := readMountInfo()
+	seen := make(map[inodeEntryKey]struct{}, len(paths))
+	out := make([]InodeEntry, 0, len(paths))
+	for _, path := range paths {
+		entry, ok := m.resolvePathWithMounts(path, mounts, mountErr)
+		if !ok {
+			continue
+		}
+		key := inodeEntryKey{dev: entry.Dev, inode: entry.Inode}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func (m *Manager) resolvePathWithMounts(path string, mounts []mountEntry, mountErr error) (InodeEntry, bool) {
 	expanded := m.expandTilde(path)
 	info, err := os.Stat(expanded)
 	if err != nil || !info.Mode().IsRegular() {
@@ -128,12 +158,11 @@ func (m *Manager) ResolveSinglePath(path string) (InodeEntry, bool) {
 	if !ok {
 		return InodeEntry{}, false
 	}
-	mounts, mountErr := readMountInfo()
 	var dev uint32
 	if mountErr == nil {
-		var err error
-		dev, err = kernelDeviceFromMounts(expanded, mounts)
-		if err != nil {
+		if d, err := kernelDeviceFromMounts(expanded, mounts); err == nil {
+			dev = d
+		} else {
 			dev = KernelDevFromStat(uint64(stat.Dev))
 		}
 	} else {
@@ -234,6 +263,21 @@ func (m *Manager) ResolveGlobsStream(ctx context.Context, patterns []string, bat
 		return nil
 	}
 
+	var recursiveGroupOrder []string
+	recursiveGroups := make(map[string][]string)
+	addRecursivePattern := func(pattern string) {
+		cleanPattern := filepath.Clean(pattern)
+		walkRoot := globStaticRoot(cleanPattern)
+		if walkRoot == "" {
+			walkRoot = "."
+		}
+		cleanWalkRoot := filepath.Clean(walkRoot)
+		if _, exists := recursiveGroups[cleanWalkRoot]; !exists {
+			recursiveGroupOrder = append(recursiveGroupOrder, cleanWalkRoot)
+		}
+		recursiveGroups[cleanWalkRoot] = append(recursiveGroups[cleanWalkRoot], filepath.ToSlash(cleanPattern))
+	}
+
 	for _, rawPattern := range patterns {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -241,14 +285,10 @@ func (m *Manager) ResolveGlobsStream(ctx context.Context, patterns []string, bat
 		pattern := m.expandTilde(rawPattern)
 
 		if strings.Contains(pattern, "**") {
-			if err := m.walkRecursivePattern(ctx, pattern, skipDirs, addCandidate); err != nil {
-				return err
-			}
+			addRecursivePattern(pattern)
 			if !filepath.IsAbs(pattern) {
 				if root := m.effectiveHomeDir(); root != "" {
-					if err := m.walkRecursivePattern(ctx, filepath.Join(root, pattern), skipDirs, addCandidate); err != nil {
-						return err
-					}
+					addRecursivePattern(filepath.Join(root, pattern))
 				}
 			}
 			continue
@@ -272,27 +312,26 @@ func (m *Manager) ResolveGlobsStream(ctx context.Context, patterns []string, bat
 		}
 	}
 
+	for _, walkRoot := range recursiveGroupOrder {
+		if err := m.walkRecursivePatterns(ctx, walkRoot, recursiveGroups[walkRoot], skipDirs, addCandidate); err != nil {
+			return err
+		}
+	}
+
 	return flush()
 }
 
-func (m *Manager) walkRecursivePattern(ctx context.Context, pattern string, skipDirs []string, onMatch func(string) error) error {
-	cleanPattern := filepath.Clean(pattern)
-	walkRoot := globStaticRoot(cleanPattern)
-	if walkRoot == "" {
-		walkRoot = "."
-	}
-	cleanWalkRoot := filepath.Clean(walkRoot)
-
+func (m *Manager) walkRecursivePatterns(ctx context.Context, cleanWalkRoot string, slashPatterns []string, skipDirs []string, onMatch func(string) error) error {
 	rootInfo, err := os.Stat(cleanWalkRoot)
 	if err != nil || !rootInfo.IsDir() {
 		return nil
 	}
 
-	slashPattern := filepath.ToSlash(cleanPattern)
+	skipMatcher := m.compileSkipDirs(cleanWalkRoot, skipDirs)
 	visited := make(map[dirVisitKey]struct{})
 
-	var walkDir func(realDir, logicalDir string, isRoot bool) error
-	walkDir = func(realDir, logicalDir string, isRoot bool) error {
+	var walkDir func(realDir, logicalDir string) error
+	walkDir = func(realDir, logicalDir string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -324,10 +363,10 @@ func (m *Manager) walkRecursivePattern(ctx context.Context, pattern string, skip
 			childLogical := filepath.Clean(filepath.Join(logicalDir, name))
 
 			if entry.IsDir() {
-				if m.shouldSkipDir(cleanWalkRoot, childLogical, skipDirs) {
+				if skipMatcher.shouldSkip(filepath.ToSlash(childLogical), name) {
 					continue
 				}
-				if err := walkDir(childReal, childLogical, false); err != nil {
+				if err := walkDir(childReal, childLogical); err != nil {
 					return err
 				}
 				continue
@@ -339,18 +378,25 @@ func (m *Manager) walkRecursivePattern(ctx context.Context, pattern string, skip
 					continue
 				}
 				if targetInfo.IsDir() {
-					if m.shouldSkipDir(cleanWalkRoot, childLogical, skipDirs) {
+					if skipMatcher.shouldSkip(filepath.ToSlash(childLogical), name) {
 						continue
 					}
-					if err := walkDir(childReal, childLogical, false); err != nil {
+					if err := walkDir(childReal, childLogical); err != nil {
 						return err
 					}
 					continue
 				}
 			}
 
-			matched, matchErr := doublestar.Match(slashPattern, filepath.ToSlash(childLogical))
-			if matchErr != nil || !matched {
+			slashChild := filepath.ToSlash(childLogical)
+			matchedAny := false
+			for _, slashPattern := range slashPatterns {
+				if matched, matchErr := doublestar.Match(slashPattern, slashChild); matchErr == nil && matched {
+					matchedAny = true
+					break
+				}
+			}
+			if !matchedAny {
 				continue
 			}
 			if err := onMatch(childLogical); err != nil {
@@ -367,7 +413,7 @@ func (m *Manager) walkRecursivePattern(ctx context.Context, pattern string, skip
 		}
 	}
 
-	return walkDir(walkStart, cleanWalkRoot, true)
+	return walkDir(walkStart, cleanWalkRoot)
 }
 
 func globStaticRoot(pattern string) string {
@@ -396,17 +442,22 @@ func globStaticRoot(pattern string) string {
 	return filepath.FromSlash(strings.Join(static, "/"))
 }
 
-func (m *Manager) shouldSkipDir(walkRoot, dirPath string, skipDirs []string) bool {
-	if len(skipDirs) == 0 {
-		return false
-	}
-	cleanWalkRoot := filepath.ToSlash(filepath.Clean(walkRoot))
-	cleanDir := filepath.ToSlash(filepath.Clean(dirPath))
-	if cleanDir == cleanWalkRoot {
-		return false
-	}
+type compiledSkipDirs struct {
+	walkRootSlash string
+	basenames     map[string]struct{}
+	absSet        map[string]struct{}
+	exactRel      []string
+	suffixes      []string
+}
 
-	base := filepath.Base(cleanDir)
+func (m *Manager) compileSkipDirs(walkRoot string, skipDirs []string) compiledSkipDirs {
+	cleanWalkRoot := filepath.ToSlash(filepath.Clean(walkRoot))
+	c := compiledSkipDirs{
+		walkRootSlash: cleanWalkRoot,
+	}
+	if len(skipDirs) == 0 {
+		return c
+	}
 	for _, rawSkip := range skipDirs {
 		s := strings.TrimSpace(rawSkip)
 		if s == "" {
@@ -414,8 +465,11 @@ func (m *Manager) shouldSkipDir(walkRoot, dirPath string, skipDirs []string) boo
 		}
 		if strings.HasPrefix(s, "~/") || strings.HasPrefix(s, "/") {
 			expanded := filepath.ToSlash(filepath.Clean(m.expandTilde(s)))
-			if cleanDir == expanded && cleanWalkRoot != expanded && !strings.HasPrefix(cleanWalkRoot, expanded+"/") {
-				return true
+			if cleanWalkRoot != expanded && !strings.HasPrefix(cleanWalkRoot, expanded+"/") {
+				if c.absSet == nil {
+					c.absSet = make(map[string]struct{})
+				}
+				c.absSet[expanded] = struct{}{}
 			}
 			continue
 		}
@@ -424,12 +478,34 @@ func (m *Manager) shouldSkipDir(walkRoot, dirPath string, skipDirs []string) boo
 			continue
 		}
 		if !strings.Contains(s, "/") {
-			if base == s {
-				return true
+			if c.basenames == nil {
+				c.basenames = make(map[string]struct{})
 			}
+			c.basenames[s] = struct{}{}
 			continue
 		}
-		if cleanDir == s || strings.HasSuffix(cleanDir, "/"+s) {
+		c.exactRel = append(c.exactRel, s)
+		c.suffixes = append(c.suffixes, "/"+s)
+	}
+	return c
+}
+
+func (c *compiledSkipDirs) shouldSkip(cleanDirSlash, base string) bool {
+	if cleanDirSlash == c.walkRootSlash {
+		return false
+	}
+	if len(c.basenames) > 0 {
+		if _, ok := c.basenames[base]; ok {
+			return true
+		}
+	}
+	if len(c.absSet) > 0 {
+		if _, ok := c.absSet[cleanDirSlash]; ok {
+			return true
+		}
+	}
+	for i, rel := range c.exactRel {
+		if cleanDirSlash == rel || strings.HasSuffix(cleanDirSlash, c.suffixes[i]) {
 			return true
 		}
 	}
@@ -457,9 +533,14 @@ func parseMountInfo(mountinfo string) ([]mountEntry, error) {
 		if err != nil {
 			continue
 		}
+		mpWithSlash := mountPoint + "/"
+		if mountPoint == "/" {
+			mpWithSlash = "/"
+		}
 		entries = append(entries, mountEntry{
-			mountPoint: mountPoint,
-			dev:        dev,
+			mountPoint:          mountPoint,
+			mountPointWithSlash: mpWithSlash,
+			dev:                 dev,
 		})
 	}
 	if err := scanner.Err(); err != nil {
@@ -485,7 +566,7 @@ func kernelDeviceFromMounts(path string, entries []mountEntry) (uint32, error) {
 	var bestDev uint32
 
 	for _, entry := range entries {
-		if !pathWithinMount(cleanPath, entry.mountPoint) {
+		if !pathWithinMount(cleanPath, entry) {
 			continue
 		}
 		if len(entry.mountPoint) >= bestLength {
@@ -520,11 +601,11 @@ func mountDevice(raw string) (uint32, error) {
 	return (uint32(major) << kernelMinorBits) | (uint32(minor) & kernelMinorMask), nil
 }
 
-func pathWithinMount(path, mountPoint string) bool {
-	if mountPoint == "/" {
+func pathWithinMount(path string, entry mountEntry) bool {
+	if entry.mountPoint == "/" {
 		return strings.HasPrefix(path, "/")
 	}
-	return path == mountPoint || strings.HasPrefix(path, mountPoint+"/")
+	return path == entry.mountPoint || strings.HasPrefix(path, entry.mountPointWithSlash)
 }
 
 func unescapeMountInfoPath(value string) string {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"fyne.io/systray"
 	"github.com/victortrac/narc/internal/events"
@@ -128,14 +129,37 @@ func Run(ctx context.Context, cfg Config, onReady func()) {
 	})
 }
 
+var (
+	userHomeOnce sync.Once
+	userHomeDir  string
+)
+
+func cachedUserHomeDir() string {
+	userHomeOnce.Do(func() {
+		userHomeDir, _ = os.UserHomeDir()
+	})
+	return userHomeDir
+}
+
+type trayRenderState struct {
+	initialized bool
+	icon        trayIconState
+	statusText  string
+	statusShown bool
+	pauseTitle  string
+	eventTitles [maxMenuEvents]string
+	eventShown  [maxMenuEvents]bool
+}
+
 func updateLoop(ctx context.Context, cfg Config, statusItem *systray.MenuItem, items []*systray.MenuItem, pauseItem *systray.MenuItem) {
 	var changeCh <-chan struct{}
 	if cfg.Source != nil {
 		changeCh = cfg.Source.Subscribe()
 	}
 
+	var state trayRenderState
 	runUpdateLoop(ctx, changeCh, func() {
-		update(cfg, statusItem, items, pauseItem)
+		update(cfg, statusItem, items, pauseItem, &state)
 	})
 }
 
@@ -156,45 +180,86 @@ func runUpdateLoop(ctx context.Context, changeCh <-chan struct{}, onUpdate func(
 	}
 }
 
-func update(cfg Config, statusItem *systray.MenuItem, items []*systray.MenuItem, pauseItem *systray.MenuItem) {
+func update(cfg Config, statusItem *systray.MenuItem, items []*systray.MenuItem, pauseItem *systray.MenuItem, state *trayRenderState) {
 	if cfg.Source == nil {
 		return
+	}
+	if state == nil {
+		state = &trayRenderState{}
 	}
 
 	if statusItem != nil {
 		message := strings.TrimSpace(cfg.Source.LastEnforcementChange())
 		if message == "" {
-			statusItem.Hide()
+			if !state.initialized || state.statusShown {
+				statusItem.Hide()
+				state.statusShown = false
+				state.statusText = ""
+			}
 		} else {
-			statusItem.SetTitle(message)
-			statusItem.Show()
+			if !state.initialized || state.statusText != message {
+				statusItem.SetTitle(message)
+				state.statusText = message
+			}
+			if !state.initialized || !state.statusShown {
+				statusItem.Show()
+				state.statusShown = true
+			}
 		}
 	}
 
+	paused := cfg.Source.EnforcementPaused()
 	if pauseItem != nil {
-		pauseItem.SetTitle(enforcementMenuTitle(cfg.Source.EnforcementPaused()))
+		title := enforcementMenuTitle(paused)
+		if !state.initialized || state.pauseTitle != title {
+			pauseItem.SetTitle(title)
+			state.pauseTitle = title
+		}
 	}
 
-	// Update icon state.
-	switch currentTrayIconState(cfg.Source.HasUnackedDenies(), cfg.Source.EnforcementPaused()) {
-	case trayIconAlert:
-		systray.SetIcon(iconAlert)
-	case trayIconPaused:
-		systray.SetIcon(iconPaused)
-	default:
-		systray.SetIcon(iconNeutral)
+	// Update icon state only when changed.
+	iconState := currentTrayIconState(cfg.Source.HasUnackedDenies(), paused)
+	if !state.initialized || state.icon != iconState {
+		switch iconState {
+		case trayIconAlert:
+			systray.SetIcon(iconAlert)
+		case trayIconPaused:
+			systray.SetIcon(iconPaused)
+		default:
+			systray.SetIcon(iconNeutral)
+		}
+		state.icon = iconState
 	}
 
-	// Update event menu items.
+	// Update event menu items only when changed.
 	recent := cfg.Source.RecentDeniedEvents(maxMenuEvents)
 	for i, item := range items {
 		if i < len(recent) {
-			item.SetTitle(eventSummary(recent[i]))
-			item.Show()
+			title := eventSummary(recent[i])
+			if i >= maxMenuEvents || !state.initialized || state.eventTitles[i] != title {
+				item.SetTitle(title)
+				if i < maxMenuEvents {
+					state.eventTitles[i] = title
+				}
+			}
+			if i >= maxMenuEvents || !state.initialized || !state.eventShown[i] {
+				item.Show()
+				if i < maxMenuEvents {
+					state.eventShown[i] = true
+				}
+			}
 		} else {
-			item.Hide()
+			if i >= maxMenuEvents || !state.initialized || state.eventShown[i] {
+				item.Hide()
+				if i < maxMenuEvents {
+					state.eventShown[i] = false
+					state.eventTitles[i] = ""
+				}
+			}
 		}
 	}
+
+	state.initialized = true
 }
 
 func currentTrayIconState(hasUnackedDenies bool, paused bool) trayIconState {
@@ -231,8 +296,7 @@ func eventSummary(e events.Event) string {
 		return fmt.Sprintf("%s → denied connection to %s:%d", process, host, e.DestinationPort)
 	}
 
-	home, _ := os.UserHomeDir()
-	return fmt.Sprintf("%s → denied access to %s", process, truncatePath(e.FilePath, home))
+	return fmt.Sprintf("%s → denied access to %s", process, truncatePath(e.FilePath, cachedUserHomeDir()))
 }
 
 func truncatePath(p string, home string) string {

@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const perDomainLookupTimeout = 5 * time.Second
+const (
+	perDomainLookupTimeout = 5 * time.Second
+	refreshMaxConcurrency  = 6
+)
 
 var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
@@ -91,7 +94,7 @@ func normalizeDNSServerAddr(server string) string {
 	return net.JoinHostPort(host, "53")
 }
 
-// NewTrustedResolver constructs a fallback resolver using explicit DNS servers.
+// NewTrustedResolver constructs an aggregating resolver using explicit DNS servers.
 func NewTrustedResolver(servers []string) NetIPResolver {
 	resolvers := make([]NetIPResolver, 0, len(servers))
 	for _, server := range servers {
@@ -99,21 +102,17 @@ func NewTrustedResolver(servers []string) NetIPResolver {
 		if serverAddr == "" {
 			continue
 		}
-		resolvers = append(resolvers, resolverFuncAdapter(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
-			r := &net.Resolver{
-				PreferGo: true,
-				Dial: func(ctx context.Context, dialNetwork, _ string) (net.Conn, error) {
-					var d net.Dialer
-					return d.DialContext(ctx, dialNetwork, serverAddr)
-				},
-			}
-			return r.LookupNetIP(ctx, network, host)
-		}))
+		r := &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, dialNetwork, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, dialNetwork, serverAddr)
+			},
+		}
+		resolvers = append(resolvers, r)
 	}
 	if len(resolvers) == 0 {
-		return resolverFuncAdapter(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
-			return net.DefaultResolver.LookupNetIP(ctx, network, host)
-		})
+		return net.DefaultResolver
 	}
 	return aggregatingResolver{resolvers: resolvers}
 }
@@ -142,18 +141,42 @@ func (r FallbackResolver) LookupNetIP(ctx context.Context, network, host string)
 }
 
 func (r aggregatingResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+	if len(r.resolvers) == 0 {
+		return nil, errors.New("no resolvers configured")
+	}
+
+	type lookupResult struct {
+		addrs []netip.Addr
+		err   error
+	}
+
+	results := make([]lookupResult, len(r.resolvers))
+	if len(r.resolvers) == 1 {
+		results[0].addrs, results[0].err = r.resolvers[0].LookupNetIP(ctx, network, host)
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(len(r.resolvers))
+		for i, resolver := range r.resolvers {
+			go func(idx int, res NetIPResolver) {
+				defer wg.Done()
+				addrs, err := res.LookupNetIP(ctx, network, host)
+				results[idx] = lookupResult{addrs: addrs, err: err}
+			}(i, resolver)
+		}
+		wg.Wait()
+	}
+
 	var (
 		lastErr error
 		seen    = make(map[netip.Addr]struct{})
 		out     []netip.Addr
 	)
-	for _, resolver := range r.resolvers {
-		addrs, err := resolver.LookupNetIP(ctx, network, host)
-		if err != nil {
-			lastErr = err
+	for _, res := range results {
+		if res.err != nil {
+			lastErr = res.err
 			continue
 		}
-		for _, addr := range addrs {
+		for _, addr := range res.addrs {
 			addr = addr.Unmap()
 			if !addr.IsValid() {
 				continue
@@ -193,58 +216,89 @@ func (c *ProviderCache) Refresh(ctx context.Context) error {
 	}
 
 	c.mu.RLock()
-	prevDomainIPs := make(map[string]map[netip.Addr]struct{}, len(c.domainIPs))
-	for domain, ips := range c.domainIPs {
-		copied := make(map[netip.Addr]struct{}, len(ips))
-		for addr := range ips {
-			copied[addr] = struct{}{}
-		}
-		prevDomainIPs[domain] = copied
-	}
+	prevDomainIPs := c.domainIPs
 	c.mu.RUnlock()
 
+	type domainJob struct {
+		provider string
+		domain   string
+	}
+	type domainResult struct {
+		resolved []netip.Addr
+		err      error
+	}
+
+	var jobs []domainJob
+	for _, provider := range c.providerOrder {
+		for _, domain := range c.providerDomains[provider] {
+			jobs = append(jobs, domainJob{provider: provider, domain: domain})
+		}
+	}
+
+	results := make([]domainResult, len(jobs))
+	if len(jobs) > 0 {
+		workers := refreshMaxConcurrency
+		if workers > len(jobs) {
+			workers = len(jobs)
+		}
+		jobCh := make(chan int, len(jobs))
+		for i := range jobs {
+			jobCh <- i
+		}
+		close(jobCh)
+
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for idx := range jobCh {
+					domainCtx, cancel := context.WithTimeout(ctx, perDomainLookupTimeout)
+					resolved, err := c.resolver.LookupNetIP(domainCtx, "ip", jobs[idx].domain)
+					cancel()
+					results[idx] = domainResult{resolved: resolved, err: err}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
 	nextProviderIPs := make(map[string]map[netip.Addr]struct{}, len(c.providerDomains))
-	nextDomainIPs := make(map[string]map[netip.Addr]struct{})
+	for _, provider := range c.providerOrder {
+		nextProviderIPs[provider] = make(map[netip.Addr]struct{})
+	}
+	nextDomainIPs := make(map[string]map[netip.Addr]struct{}, len(jobs))
 	var (
 		errs           []error
-		totalDomains   int
+		totalDomains   = len(jobs)
 		succeededCount int
 	)
 
-	for _, provider := range c.providerOrder {
-		domains := c.providerDomains[provider]
-		ips := make(map[netip.Addr]struct{})
-		for _, domain := range domains {
-			totalDomains++
-			domainCtx, cancel := context.WithTimeout(ctx, perDomainLookupTimeout)
-			resolved, err := c.resolver.LookupNetIP(domainCtx, "ip", domain)
-			cancel()
-			if err != nil {
-				errs = append(errs, err)
-				log.Printf("warning: provider cache lookup failed for %s (%s): %v", provider, domain, err)
-				if prev, ok := prevDomainIPs[domain]; ok {
-					preserved := make(map[netip.Addr]struct{}, len(prev))
-					for addr := range prev {
-						preserved[addr] = struct{}{}
-						ips[addr] = struct{}{}
-					}
-					nextDomainIPs[domain] = preserved
+	for i, job := range jobs {
+		res := results[i]
+		ips := nextProviderIPs[job.provider]
+		if res.err != nil {
+			errs = append(errs, res.err)
+			log.Printf("warning: provider cache lookup failed for %s (%s): %v", job.provider, job.domain, res.err)
+			if prev, ok := prevDomainIPs[job.domain]; ok {
+				for addr := range prev {
+					ips[addr] = struct{}{}
 				}
+				nextDomainIPs[job.domain] = prev
+			}
+			continue
+		}
+		succeededCount++
+		domainSet := make(map[netip.Addr]struct{}, len(res.resolved))
+		for _, addr := range res.resolved {
+			addr = addr.Unmap()
+			if !isPublicAddr(addr) {
 				continue
 			}
-			succeededCount++
-			domainSet := make(map[netip.Addr]struct{}, len(resolved))
-			for _, addr := range resolved {
-				addr = addr.Unmap()
-				if !IsPublicIP(addr.String()) {
-					continue
-				}
-				domainSet[addr] = struct{}{}
-				ips[addr] = struct{}{}
-			}
-			nextDomainIPs[domain] = domainSet
+			domainSet[addr] = struct{}{}
+			ips[addr] = struct{}{}
 		}
-		nextProviderIPs[provider] = ips
+		nextDomainIPs[job.domain] = domainSet
 	}
 
 	c.mu.Lock()
@@ -300,6 +354,10 @@ func IsPublicIP(ip string) bool {
 	if err != nil {
 		return false
 	}
+	return isPublicAddr(addr)
+}
+
+func isPublicAddr(addr netip.Addr) bool {
 	addr = addr.Unmap()
 	if !addr.IsValid() ||
 		!addr.IsGlobalUnicast() ||

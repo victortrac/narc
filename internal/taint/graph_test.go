@@ -315,3 +315,55 @@ func TestGraphDeepCopiesInputAndHistoricalTags(t *testing.T) {
 		t.Fatalf("State() did not deep-copy HistoricalProcesses tags: %v", s2.HistoricalProcesses[0].ProviderTags)
 	}
 }
+
+func TestGraphPointQueriesAndDerivedFilesCap(t *testing.T) {
+	graph := NewGraph(DefaultClassifier{})
+	graph.SetMaxDerivedFiles(2)
+
+	t0 := time.Unix(1710000000, 0).UTC()
+	if graph.IsLiveTainted(42) {
+		t.Fatal("expected pid 42 untainted initially")
+	}
+	if _, ok := graph.LiveProcess(42); ok {
+		t.Fatal("expected LiveProcess(42) = false initially")
+	}
+
+	graph.RecordFileRead(42, 1000, "victor", "login", "/usr/bin/python3", "/home/victor/.aws/credentials", t0)
+	if !graph.IsLiveTainted(42) {
+		t.Fatal("expected pid 42 live-tainted")
+	}
+	proc, ok := graph.LiveProcess(42)
+	if !ok || proc.Executable != "/usr/bin/python3" {
+		t.Fatalf("LiveProcess(42) = (%+v, %v), want python3", proc, ok)
+	}
+	proc.ProviderTags[0] = "mutated"
+	proc2, _ := graph.LiveProcess(42)
+	if proc2.ProviderTags[0] != "aws" {
+		t.Fatalf("LiveProcess did not clone ProviderTags: %v", proc2.ProviderTags)
+	}
+
+	pids := graph.LivePIDs()
+	if len(pids) != 1 || pids[0] != 42 {
+		t.Fatalf("LivePIDs() = %v, want [42]", pids)
+	}
+
+	// Create 3 derived files with cap=2 -> oldest (/tmp/a) must be evicted.
+	graph.RecordCreatedFile(42, "/tmp/a", t0.Add(1*time.Second))
+	graph.RecordCreatedFile(42, "/tmp/b", t0.Add(2*time.Second))
+	graph.RecordCreatedFile(42, "/tmp/c", t0.Add(3*time.Second))
+
+	paths := graph.DerivedPaths()
+	if len(paths) != 2 {
+		t.Fatalf("DerivedPaths() len = %d, want 2: %v", len(paths), paths)
+	}
+	state := graph.State()
+	if _, exists := state.DerivedFiles["/tmp/a"]; exists {
+		t.Fatalf("expected oldest derived file /tmp/a to be evicted, got %+v", state.DerivedFiles)
+	}
+	if _, exists := state.DerivedFiles["/tmp/b"]; !exists {
+		t.Fatal("expected /tmp/b retained")
+	}
+	if _, exists := state.DerivedFiles["/tmp/c"]; !exists {
+		t.Fatal("expected /tmp/c retained")
+	}
+}

@@ -473,3 +473,21 @@ func TestResolveGlobsFollowsSymlinkedSubdirsAndBreaksCycles(t *testing.T) {
 		t.Fatalf("resolved path = %q, want %q", entries[0].Path, wantLogical)
 	}
 }
+
+func TestManagerResolvePathsBatch(t *testing.T) {
+	dir := t.TempDir()
+	f1 := filepath.Join(dir, "a.txt")
+	f2 := filepath.Join(dir, "b.txt")
+	if err := os.WriteFile(f1, []byte("a"), 0600); err != nil {
+		t.Fatalf("WriteFile(f1): %v", err)
+	}
+	if err := os.WriteFile(f2, []byte("b"), 0600); err != nil {
+		t.Fatalf("WriteFile(f2): %v", err)
+	}
+
+	m := NewManager(dir)
+	entries := m.ResolvePaths([]string{f1, f2, f1, filepath.Join(dir, "missing.txt")})
+	if len(entries) != 2 {
+		t.Fatalf("ResolvePaths() len = %d, want 2: %+v", len(entries), entries)
+	}
+}

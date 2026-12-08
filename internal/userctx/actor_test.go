@@ -71,3 +71,20 @@ func TestActorTTLCacheHitsAndExpires(t *testing.T) {
 		t.Fatalf("expected root fast path without lookup, lookups=%d root=%+v", lookups, root)
 	}
 }
+
+func TestActorTTLCacheBoundedSize(t *testing.T) {
+	cache := &actorTTLCache{
+		ttl:     5 * time.Minute,
+		entries: make(map[uint32]cachedActor),
+	}
+	t0 := time.Unix(1710000000, 0).UTC()
+	lookup := func(uid string) (*user.User, error) {
+		return &user.User{Uid: uid, Username: "u" + uid}, nil
+	}
+	for uid := uint32(1); uid <= maxActorCacheEntries+10; uid++ {
+		_ = cache.getOrLookup(uid, t0, lookup)
+	}
+	if len(cache.entries) > maxActorCacheEntries {
+		t.Fatalf("actorTTLCache grew past max (%d): got %d", maxActorCacheEntries, len(cache.entries))
+	}
+}

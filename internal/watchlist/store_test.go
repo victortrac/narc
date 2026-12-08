@@ -1449,3 +1449,55 @@ func TestGlobMatchPathEdgeCasesAndSymlinkCanonicalization(t *testing.T) {
 		t.Fatalf("expected symlinked glob %q to match real exe %q", filepath.Join(linkBin, "*"), realTool)
 	}
 }
+
+func TestStoreSnapshotAndFindOrCreateEntryAndAddRule(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "watchlist.yaml")
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+
+	wl1, text1, err := store.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot() error: %v", err)
+	}
+	if len(wl1.Files) == 0 || text1 == "" {
+		t.Fatal("expected non-empty snapshot")
+	}
+
+	entry, rule, created, err := store.FindOrCreateEntryAndAddRule("files", "/tmp/new-secret.env", "", Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "allow",
+	})
+	if err != nil {
+		t.Fatalf("FindOrCreateEntryAndAddRule() error: %v", err)
+	}
+	if !created || entry.ID == "" || rule.ID == "" {
+		t.Fatalf("unexpected result: entry=%+v rule=%+v created=%v", entry, rule, created)
+	}
+
+	// Second call reuses existing entry and updates rule.
+	entry2, rule2, created2, err := store.FindOrCreateEntryAndAddRule("files", "/tmp/new-secret.env", "", Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "deny",
+	})
+	if err != nil {
+		t.Fatalf("second FindOrCreateEntryAndAddRule() error: %v", err)
+	}
+	if created2 || entry2.ID != entry.ID || rule2.Decision != "deny" {
+		t.Fatalf("expected existing entry update, got entry2=%+v rule2=%+v created2=%v", entry2, rule2, created2)
+	}
+
+	gotRule, found := store.LookupRule("/usr/bin/cat", "file", "/tmp/new-secret.env")
+	if !found || gotRule.Decision != "deny" {
+		t.Fatalf("LookupRule() = (%+v, %v), want deny", gotRule, found)
+	}
+
+	_, text2, err := store.Snapshot()
+	if err != nil {
+		t.Fatalf("second Snapshot() error: %v", err)
+	}
+	if text2 == text1 {
+		t.Fatal("expected cached YAML snapshot to invalidate after mutation")
+	}
+}

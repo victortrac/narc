@@ -509,14 +509,15 @@ func TestProcessorSweepThrottledAndTriggeredByThreshold(t *testing.T) {
 	p := NewProcessor(eventCh, ttl, 100)
 
 	// Insert an expired dedup entry manually to observe whether sweep runs.
+	expiredKey := eventDedupKey{resource: "expired-key"}
 	p.mu.Lock()
-	p.dedup["expired-key"] = time.Now().Add(-time.Second)
+	p.dedup[expiredKey] = time.Now().Add(-time.Second)
 	p.mu.Unlock()
 
 	// Recording a single event within sweepInterval with small maps must NOT sweep.
 	p.RecordEvent(makeEvent("/usr/bin/cat", "/etc/passwd"))
 	p.mu.RLock()
-	_, stillPresent := p.dedup["expired-key"]
+	_, stillPresent := p.dedup[expiredKey]
 	p.mu.RUnlock()
 	if !stillPresent {
 		t.Fatal("expected sweep to be skipped within sweepInterval when maps are small")
@@ -525,13 +526,13 @@ func TestProcessorSweepThrottledAndTriggeredByThreshold(t *testing.T) {
 	// Exceeding sweepMapThreshold triggers a sweep immediately.
 	p.mu.Lock()
 	for i := 0; i <= sweepMapThreshold; i++ {
-		p.dedup[fmt.Sprintf("k-%d", i)] = time.Now().Add(-time.Second)
+		p.dedup[eventDedupKey{pid: uint32(i + 1), resource: "expired"}] = time.Now().Add(-time.Second)
 	}
 	p.mu.Unlock()
 
 	p.RecordEvent(makeEvent("/usr/bin/ls", "/etc/passwd"))
 	p.mu.RLock()
-	_, stillPresent = p.dedup["expired-key"]
+	_, stillPresent = p.dedup[expiredKey]
 	dedupLen := len(p.dedup)
 	p.mu.RUnlock()
 	if stillPresent || dedupLen > 2 {
@@ -689,8 +690,8 @@ func TestProcessorDedupKeyFieldsAndIPv6Normalization(t *testing.T) {
 	if _, ok := p.RecordEvent(v6b); ok {
 		t.Fatal("expected equivalent IPv6 DestinationHost forms to deduplicate")
 	}
-	if got := dedupResource(v6a); got != "[2001:db8::1]:443" {
-		t.Fatalf("dedupResource(v6) = %q, want [2001:db8::1]:443", got)
+	if gotHost, gotPort := dedupResource(v6a); gotHost != "[2001:db8::1]" || gotPort != 443 {
+		t.Fatalf("dedupResource(v6) = (%q, %d), want ([2001:db8::1], 443)", gotHost, gotPort)
 	}
 }
 
@@ -733,5 +734,44 @@ func TestProcessorDeepCopiesAndUnsubscribe(t *testing.T) {
 	}
 	if !stored.ReviewedAt.Equal(time.Unix(1710000000, 0).UTC()) {
 		t.Fatalf("expected stored ReviewedAt unchanged, got %v", stored.ReviewedAt)
+	}
+}
+
+func TestProcessorRingBufferEventsWindowAndUnackedCount(t *testing.T) {
+	p := NewProcessor(make(chan Event, 10), 5*time.Second, 3)
+
+	// Record 2 denied events (unackedCount = 2) and 3 allowed events, wrapping the 3-slot ring buffer.
+	e1, _ := p.RecordEvent(Event{Type: FileAccess, PID: 1, Executable: "/bin/a", FilePath: "/f1", Decision: "denied"})
+	e2, _ := p.RecordEvent(Event{Type: FileAccess, PID: 2, Executable: "/bin/b", FilePath: "/f2", Decision: "denied"})
+	if !p.HasUnackedDenies() {
+		t.Fatal("expected HasUnackedDenies() = true")
+	}
+
+	// Evict e1 by recording e3 and e4 (ring holds e2, e3, e4).
+	p.RecordEvent(Event{Type: FileAccess, PID: 3, Executable: "/bin/c", FilePath: "/f3", Decision: "allowed"})
+	p.RecordEvent(Event{Type: FileAccess, PID: 4, Executable: "/bin/d", FilePath: "/f4", Decision: "allowed"})
+	if !p.HasUnackedDenies() {
+		t.Fatal("expected HasUnackedDenies() = true while e2 is still in ring")
+	}
+
+	// Verify EventsWindow returns chronological slice of most recent events.
+	win := p.EventsWindow(2)
+	if len(win) != 2 || win[0].FilePath != "/f3" || win[1].FilePath != "/f4" {
+		t.Fatalf("EventsWindow(2) = %+v, want [/f3, /f4]", win)
+	}
+	all := p.EventsWindow(0)
+	if len(all) != 3 || all[0].ID != e2.ID || all[1].FilePath != "/f3" || all[2].FilePath != "/f4" {
+		t.Fatalf("EventsWindow(0) = %+v, want [e2, /f3, /f4]", all)
+	}
+	if _, found := p.GetEvent(e1.ID); found {
+		t.Fatal("expected evicted e1 not found")
+	}
+
+	// Review e2 -> unackedCount drops to 0.
+	if _, ok := p.ReviewEvent(e2.ID, "ack", time.Now()); !ok {
+		t.Fatal("expected ReviewEvent(e2) to succeed")
+	}
+	if p.HasUnackedDenies() {
+		t.Fatal("expected HasUnackedDenies() = false after reviewing e2")
 	}
 }

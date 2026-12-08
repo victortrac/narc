@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/victortrac/narc/internal/userctx"
 	"gopkg.in/yaml.v3"
@@ -30,14 +32,25 @@ type Config struct {
 	SkipGlobDirs            []string `yaml:"skip_glob_dirs" json:"skip_glob_dirs"`
 }
 
+var (
+	defaultConfigOnce  sync.Once
+	defaultConfigValue Config
+)
+
 // Default returns a Config loaded from the embedded default_config.yaml file.
 func Default() Config {
-	var cfg Config
-	dec := yaml.NewDecoder(bytes.NewReader(defaultConfigYAML))
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-		panic(fmt.Sprintf("parse embedded default_config.yaml: %v", err))
-	}
+	defaultConfigOnce.Do(func() {
+		var cfg Config
+		dec := yaml.NewDecoder(bytes.NewReader(defaultConfigYAML))
+		dec.KnownFields(true)
+		if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+			panic(fmt.Sprintf("parse embedded default_config.yaml: %v", err))
+		}
+		defaultConfigValue = cfg
+	})
+	cfg := defaultConfigValue
+	cfg.TrustedDNSServers = slices.Clone(defaultConfigValue.TrustedDNSServers)
+	cfg.SkipGlobDirs = slices.Clone(defaultConfigValue.SkipGlobDirs)
 	return cfg
 }
 
@@ -51,14 +64,13 @@ func ConfigPath(configDir string) string {
 func Load(configDir string) (Config, error) {
 	configPath := ConfigPath(configDir)
 
-	if _, err := os.Stat(configPath); errors.Is(err, os.ErrNotExist) {
+	data, err := os.ReadFile(configPath)
+	if errors.Is(err, os.ErrNotExist) {
 		if err := userctx.WriteFileOwned(configPath, defaultConfigYAML, 0600); err != nil {
 			return Config{}, err
 		}
 		return Default(), nil
 	}
-
-	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return Config{}, err
 	}
