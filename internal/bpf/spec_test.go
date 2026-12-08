@@ -212,12 +212,11 @@ func TestHostnameTemplateMapsPresent(t *testing.T) {
 		t.Fatalf("loadAudit: %v", err)
 	}
 
-	watchlistMap, ok := spec.Maps["hostname_watchlist"]
-	if !ok {
-		t.Fatal("hostname_watchlist map spec not found")
+	if _, ok := spec.Maps["hostname_watchlist"]; ok {
+		t.Fatal("dead hostname_watchlist map should be removed")
 	}
-	if watchlistMap.Type != ebpf.Hash {
-		t.Fatalf("hostname_watchlist map type = %v, want %v", watchlistMap.Type, ebpf.Hash)
+	if _, ok := spec.Maps["hostname_watch_ports"]; ok {
+		t.Fatal("dead hostname_watch_ports map should be removed")
 	}
 
 	policyMap, ok := spec.Maps["executable_hostname_policy"]
@@ -226,14 +225,6 @@ func TestHostnameTemplateMapsPresent(t *testing.T) {
 	}
 	if policyMap.Type != ebpf.Hash {
 		t.Fatalf("executable_hostname_policy map type = %v, want %v", policyMap.Type, ebpf.Hash)
-	}
-
-	watchPortsMap, ok := spec.Maps["hostname_watch_ports"]
-	if !ok {
-		t.Fatal("hostname_watch_ports map spec not found")
-	}
-	if watchPortsMap.Type != ebpf.Hash {
-		t.Fatalf("hostname_watch_ports map type = %v, want %v", watchPortsMap.Type, ebpf.Hash)
 	}
 
 	policyPortsMap, ok := spec.Maps["executable_hostname_port_policies"]
@@ -471,9 +462,9 @@ func TestAuditSourceTaintPrecedesNetworkWatchlist(t *testing.T) {
 
 	body := extractCFunctionBody(t, source, "static __always_inline int check_network_access(")
 	// Skip the early `if (paused)` block to inspect active enforcement precedence.
-	afterPaused := strings.Index(body, "int is_public =")
+	afterPaused := strings.Index(body, "struct network_policy_key key =")
 	if afterPaused < 0 {
-		t.Fatal("check_network_access missing is_public calculation")
+		t.Fatal("check_network_access missing network_policy_key lookup")
 	}
 	active := body[afterPaused:]
 
@@ -779,6 +770,7 @@ func TestDaemonPIDMapAndSelfExclusion(t *testing.T) {
 		"int BPF_PROG(audit_file_open,",
 		"static __always_inline int check_network_access(",
 		"int audit_getaddrinfo(",
+		"int BPF_PROG(audit_process_exec,",
 		"int BPF_PROG(audit_process_fork,",
 	} {
 		body := extractCFunctionBody(t, source, fn)

@@ -605,8 +605,6 @@ type fakeLoader struct {
 	removedNetworks               []uint32
 	executableNetPolicies         []fakeExecutableNetworkPolicy
 	networkWatchlist              []fakeWatchedNetwork
-	hostnameWatchTemplates        []fakeHostnameWatchTemplate
-	hostnameWatchPorts            []fakeHostnameWatchPorts
 	hostnamePolicyTemplates       []fakeHostnamePolicyTemplate
 	hostnamePortPolicies          []fakeHostnamePortPolicyTemplate
 	enforcementPausedCalls        []bool
@@ -662,16 +660,6 @@ type fakeWatchedNetwork struct {
 	family uint16
 	ip     string
 	port   uint16
-}
-
-type fakeHostnameWatchTemplate struct {
-	host string
-	port uint16
-}
-
-type fakeHostnameWatchPorts struct {
-	host  string
-	ports []uint16
 }
 
 type fakeHostnamePolicyTemplate struct {
@@ -835,6 +823,12 @@ func (f *fakeLoader) DeletePoliciesForPID(pidTgid uint64) error {
 	f.deletedPolicies = append(f.deletedPolicies, pidTgid)
 	return nil
 }
+func (f *fakeLoader) DeleteNetworkPolicy(tgid uint32, family uint16, ip string, port uint16) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.removedNetworks = append(f.removedNetworks, tgid)
+	return nil
+}
 func (f *fakeLoader) DeleteNetworkPoliciesForPID(tgid uint32) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -858,43 +852,6 @@ func (f *fakeLoader) DeleteNetworkWatch(family uint16, ip string, port uint16) e
 		kept = append(kept, entry)
 	}
 	f.networkWatchlist = kept
-	return nil
-}
-func (f *fakeLoader) SetHostnameWatch(host string, port uint16) error {
-	f.hostnameWatchTemplates = append(f.hostnameWatchTemplates, fakeHostnameWatchTemplate{
-		host: host,
-		port: port,
-	})
-	return nil
-}
-func (f *fakeLoader) DeleteHostnameWatch(host string, port uint16) error {
-	var kept []fakeHostnameWatchTemplate
-	for _, entry := range f.hostnameWatchTemplates {
-		if entry.host == host && entry.port == port {
-			continue
-		}
-		kept = append(kept, entry)
-	}
-	f.hostnameWatchTemplates = kept
-	return nil
-}
-func (f *fakeLoader) SetHostnameWatchPorts(host string, ports []uint16) error {
-	copied := append([]uint16(nil), ports...)
-	f.hostnameWatchPorts = append(f.hostnameWatchPorts, fakeHostnameWatchPorts{
-		host:  host,
-		ports: copied,
-	})
-	return nil
-}
-func (f *fakeLoader) DeleteHostnameWatchPorts(host string) error {
-	var kept []fakeHostnameWatchPorts
-	for _, entry := range f.hostnameWatchPorts {
-		if entry.host == host {
-			continue
-		}
-		kept = append(kept, entry)
-	}
-	f.hostnameWatchPorts = kept
 	return nil
 }
 func (f *fakeLoader) SetExecutableHostnamePolicy(dev uint32, inode uint64, host string, port uint16, decision uint8) error {
@@ -1096,58 +1053,6 @@ func TestApplyWatchlistSynchronouslyResolvesStoredNetworkPolicyDestinations(t *t
 	}
 }
 
-func TestApplyWatchlistProgramsHostnameWatchTemplates(t *testing.T) {
-	loader := &fakeLoader{}
-	d := &Daemon{
-		loader:      loader,
-		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.113.3")}}},
-	}
-
-	if err := d.applyWatchlist(watchlist.Watchlist{Network: []watchlist.WatchlistEntry{{Destination: "github.com:443"}}}); err != nil {
-		t.Fatalf("applyWatchlist() error: %v", err)
-	}
-
-	field := reflect.ValueOf(loader).Elem().FieldByName("hostnameWatchTemplates")
-	if !field.IsValid() {
-		t.Fatal("expected fakeLoader to expose hostnameWatchTemplates")
-	}
-	if field.Len() != 1 {
-		t.Fatalf("expected 1 hostname watch template, got %d", field.Len())
-	}
-	entry := field.Index(0)
-	host := entry.FieldByName("host")
-	port := entry.FieldByName("port")
-	if !host.IsValid() || !port.IsValid() {
-		t.Fatal("expected hostname watch template to expose host and port")
-	}
-	if host.String() != "github.com" || uint16(port.Uint()) != 443 {
-		t.Fatalf("unexpected hostname watch template: host=%q port=%d", host.String(), uint16(port.Uint()))
-	}
-}
-
-func TestApplyWatchlistProgramsHostnameWatchPortTemplates(t *testing.T) {
-	loader := &fakeLoader{}
-	d := &Daemon{
-		loader:      loader,
-		dnsResolver: fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.113.3")}}},
-	}
-
-	if err := d.applyWatchlist(watchlist.Watchlist{Network: []watchlist.WatchlistEntry{{Destination: "github.com:443"}}}); err != nil {
-		t.Fatalf("applyWatchlist() error: %v", err)
-	}
-
-	if len(loader.hostnameWatchPorts) != 1 {
-		t.Fatalf("expected 1 hostname watch port template, got %d", len(loader.hostnameWatchPorts))
-	}
-	got := loader.hostnameWatchPorts[0]
-	if got.host != "github.com" {
-		t.Fatalf("hostname watch port template host = %q, want %q", got.host, "github.com")
-	}
-	if len(got.ports) != 1 || got.ports[0] != 443 {
-		t.Fatalf("hostname watch port template ports = %v, want [443]", got.ports)
-	}
-}
-
 func TestApplyWatchlistDoesNotPromoteExecutableScopedNetworkRulesToGlobalWatch(t *testing.T) {
 	dir := t.TempDir()
 	executablePath := filepath.Join(dir, "curl")
@@ -1185,9 +1090,6 @@ func TestApplyWatchlistDoesNotPromoteExecutableScopedNetworkRulesToGlobalWatch(t
 		t.Fatalf("applyWatchlist() error: %v", err)
 	}
 
-	if len(loader.hostnameWatchTemplates) != 0 {
-		t.Fatalf("expected 0 global hostname watch templates, got %d", len(loader.hostnameWatchTemplates))
-	}
 	if ports := d.networkWatchHosts["github.com"]; len(ports) != 0 {
 		t.Fatalf("expected no global watch ports for github.com, got %v", ports)
 	}
@@ -1551,14 +1453,20 @@ func TestRefreshResolvedNetworkStateUpdatesExecutableNetworkPoliciesWithFreshDNS
 		t.Fatalf("AddRule() error: %v", err)
 	}
 
-	type rotatingResolver struct{ calls int }
+	type rotatingResolver struct {
+		mu    sync.Mutex
+		calls int
+	}
 	var resolver rotatingResolver
 	d := &Daemon{
 		store:  store,
 		loader: &fakeLoader{},
 		dnsResolver: fakeNetIPResolverFunc(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			resolver.mu.Lock()
 			resolver.calls++
-			if resolver.calls == 1 {
+			call := resolver.calls
+			resolver.mu.Unlock()
+			if call == 1 {
 				return []netip.Addr{netip.MustParseAddr("140.82.113.4")}, nil
 			}
 			return []netip.Addr{netip.MustParseAddr("140.82.114.4")}, nil
@@ -1677,12 +1585,10 @@ func TestApplyWatchlistSynchronouslySeedsResolvedNetworkPolicies(t *testing.T) {
 		loader:                   loader,
 		dnsResolver:              resolver,
 		hostnameLookups:          newHostnameLookupCache(5 * time.Minute),
-		networkWatchCache:        make(map[networkWatchCacheKey]struct{}),
-		networkWatchHosts:        make(map[string]map[uint16]struct{}),
-		hostnameWatchCache:       make(map[hostnameTemplateCacheKey]struct{}),
-		hostnamePolicyCache:      make(map[hostnamePolicyTemplateCacheKey]uint8),
-		executableNetCache:       make(map[executableNetworkPolicyCacheKey]uint8),
-		resolvedNetworkRefreshCh: make(chan struct{}, 1),
+		networkWatchCache:   make(map[networkWatchCacheKey]struct{}),
+		networkWatchHosts:   make(map[string]map[uint16]struct{}),
+		hostnamePolicyCache: make(map[hostnamePolicyTemplateCacheKey]uint8),
+		executableNetCache:  make(map[executableNetworkPolicyCacheKey]uint8),
 	}
 
 	if err := d.applyWatchlist(store.Get()); err != nil {
@@ -1744,14 +1650,11 @@ func TestApplyWatchlistSynchronouslyUnionsRotatingDNSResponses(t *testing.T) {
 			}
 		}),
 		hostnameLookups:          newHostnameLookupCache(5 * time.Minute),
-		networkWatchCache:        make(map[networkWatchCacheKey]struct{}),
-		networkWatchHosts:        make(map[string]map[uint16]struct{}),
-		hostnameWatchCache:       make(map[hostnameTemplateCacheKey]struct{}),
-		hostnameWatchPortsCache:  make(map[string][]uint16),
-		hostnamePolicyCache:      make(map[hostnamePolicyTemplateCacheKey]uint8),
-		hostnamePortPolicyCache:  make(map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision),
-		executableNetCache:       make(map[executableNetworkPolicyCacheKey]uint8),
-		resolvedNetworkRefreshCh: make(chan struct{}, 1),
+		networkWatchCache:       make(map[networkWatchCacheKey]struct{}),
+		networkWatchHosts:       make(map[string]map[uint16]struct{}),
+		hostnamePolicyCache:     make(map[hostnamePolicyTemplateCacheKey]uint8),
+		hostnamePortPolicyCache: make(map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision),
+		executableNetCache:      make(map[executableNetworkPolicyCacheKey]uint8),
 	}
 
 	if err := d.applyWatchlist(store.Get()); err != nil {
@@ -1806,14 +1709,11 @@ func TestApplyWatchlistSynchronouslyUsesSeedResolversToUnionAdditionalDNSAnswers
 		dnsResolver:   systemResolver,
 		seedResolvers: []taint.NetIPResolver{systemResolver, trustedResolver},
 		hostnameLookups:          newHostnameLookupCache(5 * time.Minute),
-		networkWatchCache:        make(map[networkWatchCacheKey]struct{}),
-		networkWatchHosts:        make(map[string]map[uint16]struct{}),
-		hostnameWatchCache:       make(map[hostnameTemplateCacheKey]struct{}),
-		hostnameWatchPortsCache:  make(map[string][]uint16),
-		hostnamePolicyCache:      make(map[hostnamePolicyTemplateCacheKey]uint8),
-		hostnamePortPolicyCache:  make(map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision),
-		executableNetCache:       make(map[executableNetworkPolicyCacheKey]uint8),
-		resolvedNetworkRefreshCh: make(chan struct{}, 1),
+		networkWatchCache:       make(map[networkWatchCacheKey]struct{}),
+		networkWatchHosts:       make(map[string]map[uint16]struct{}),
+		hostnamePolicyCache:     make(map[hostnamePolicyTemplateCacheKey]uint8),
+		hostnamePortPolicyCache: make(map[hostnamePolicyPortsCacheKey][]bpf.HostPortDecision),
+		executableNetCache:      make(map[executableNetworkPolicyCacheKey]uint8),
 	}
 
 	if err := d.applyWatchlist(store.Get()); err != nil {
@@ -1853,12 +1753,10 @@ func TestRefreshResolvedNetworkStateResyncsPromptedProcessAfterNetworkRuleChange
 		loader:                   loader,
 		dnsResolver:              fakeNetIPResolver{records: map[string][]netip.Addr{"github.com": {netip.MustParseAddr("140.82.113.4")}}},
 		hostnameLookups:          newHostnameLookupCache(5 * time.Minute),
-		networkWatchCache:        make(map[networkWatchCacheKey]struct{}),
-		networkWatchHosts:        make(map[string]map[uint16]struct{}),
-		hostnameWatchCache:       make(map[hostnameTemplateCacheKey]struct{}),
-		hostnamePolicyCache:      make(map[hostnamePolicyTemplateCacheKey]uint8),
-		executableNetCache:       make(map[executableNetworkPolicyCacheKey]uint8),
-		resolvedNetworkRefreshCh: make(chan struct{}, 1),
+		networkWatchCache:   make(map[networkWatchCacheKey]struct{}),
+		networkWatchHosts:   make(map[string]map[uint16]struct{}),
+		hostnamePolicyCache: make(map[hostnamePolicyTemplateCacheKey]uint8),
+		executableNetCache:  make(map[executableNetworkPolicyCacheKey]uint8),
 	}
 
 	if err := d.applyWatchlist(store.Get()); err != nil {
@@ -1962,7 +1860,6 @@ func TestRefreshResolvedNetworkLoopRunsInitialRefreshImmediately(t *testing.T) {
 		loader:                         loader,
 		dnsResolver:                    resolver,
 		hostnameLookups:                newHostnameLookupCache(5 * time.Minute),
-		resolvedNetworkRefreshCh:       make(chan struct{}, 1),
 		resolvedNetworkRefreshInterval: 0,
 	}
 
@@ -3492,8 +3389,8 @@ func TestHandleProcessExitCleansUpLeaderProcess(t *testing.T) {
 	if len(loader.removedNetworks) != 1 || loader.removedNetworks[0] != 700 {
 		t.Fatalf("removedNetworks = %v, want [700]", loader.removedNetworks)
 	}
-	if len(loader.removedTainted) != 1 || loader.removedTainted[0] != 700 {
-		t.Fatalf("removedTainted = %v, want [700]", loader.removedTainted)
+	if len(loader.removedTainted) != 0 {
+		t.Fatalf("removedTainted = %v, want empty (kernel audit_process_exit already deletes tainted_pids)", loader.removedTainted)
 	}
 	if _, ok := d.taintGraph.State().LiveProcesses[700]; ok {
 		t.Fatal("expected pid 700 to be removed from live taint after leader exit")
@@ -3531,8 +3428,11 @@ func TestHandleProcessExitIgnoresMissingTaintedMarker(t *testing.T) {
 	if strings.Contains(logs.String(), "warning: removing tainted pid 700") {
 		t.Fatalf("expected missing tainted marker to be ignored, got logs %q", logs.String())
 	}
-	if len(loader.removedTainted) != 1 || loader.removedTainted[0] != 700 {
-		t.Fatalf("removedTainted = %v, want [700]", loader.removedTainted)
+	if len(loader.removedTainted) != 0 {
+		t.Fatalf("removedTainted = %v, want empty (kernel audit_process_exit already deletes tainted_pids)", loader.removedTainted)
+	}
+	if _, ok := d.taintGraph.State().LiveProcesses[700]; ok {
+		t.Fatal("expected pid 700 to be removed from live taint after exit")
 	}
 }
 
@@ -3748,20 +3648,29 @@ func (f fakeNetIPResolver) LookupNetIP(_ context.Context, _ string, host string)
 }
 
 type countingNetIPResolver struct {
+	mu      sync.Mutex
 	records map[string][]netip.Addr
 	counts  map[string]int
 }
 
 func (r *countingNetIPResolver) LookupNetIP(_ context.Context, _ string, host string) ([]netip.Addr, error) {
+	r.mu.Lock()
 	if r.counts == nil {
 		r.counts = make(map[string]int)
 	}
 	r.counts[host]++
-	return r.records[host], nil
+	addrs := r.records[host]
+	r.mu.Unlock()
+	return addrs, nil
 }
 
 func (r *countingNetIPResolver) LookupCount(host string) int {
-	if r == nil || r.counts == nil {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.counts == nil {
 		return 0
 	}
 	return r.counts[host]
@@ -4625,9 +4534,6 @@ func TestCachedExecutableIdentityReusesWatcherAndCache(t *testing.T) {
 	if !ok1 || ino1 == 0 {
 		t.Fatalf("first cachedExecutableIdentity failed: (%d, %d, %v)", dev1, ino1, ok1)
 	}
-	if len(d.exeIdentityCache) != 1 {
-		t.Fatalf("expected 1 cached exe identity, got %d", len(d.exeIdentityCache))
-	}
 
 	dev2, ino2, ok2 := d.cachedExecutableIdentity(exe)
 	if !ok2 || dev2 != dev1 || ino2 != ino1 {
@@ -4898,8 +4804,8 @@ func TestHandleProcessExitDefersCleanupWhileThreadsSurvive(t *testing.T) {
 	if _, ok := d.taintGraph.State().LiveProcesses[700]; ok {
 		t.Fatal("expected pid 700 to be untainted after last surviving thread exited")
 	}
-	if len(loader.removedTainted) != 1 || loader.removedTainted[0] != 700 {
-		t.Fatalf("removedTainted = %v, want [700]", loader.removedTainted)
+	if len(loader.removedTainted) != 0 {
+		t.Fatalf("removedTainted = %v, want empty (kernel audit_process_exit already deletes tainted_pids)", loader.removedTainted)
 	}
 	if len(loader.deletedFilePolicies) != 1 || len(loader.removedNetworks) != 1 {
 		t.Fatalf("expected file and network policies deleted, got file=%+v net=%+v",
@@ -5427,5 +5333,269 @@ func TestRecordFileReadTaintClearsKernelTaintOnExemptRead(t *testing.T) {
 	}
 	if len(loader.removedTainted) != 1 || loader.removedTainted[0] != 4242 {
 		t.Fatalf("removedTainted = %v, want [4242]", loader.removedTainted)
+	}
+}
+
+func TestApplyWatchlistReusesCachedDNSAndSkipsRecentlyFailedHosts(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+	if err := store.Save(watchlist.Watchlist{
+		Network: []watchlist.WatchlistEntry{
+			{Destination: "github.com:443"},
+			{Destination: "dead.example.invalid:443"},
+		},
+	}); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+
+	resolver := &countingNetIPResolver{
+		records: map[string][]netip.Addr{
+			"github.com": {netip.MustParseAddr("140.82.114.4")},
+		},
+	}
+	d := &Daemon{
+		store:           store,
+		loader:          &fakeLoader{},
+		dnsResolver:     resolver,
+		hostnameLookups: newHostnameLookupCache(5 * time.Minute),
+	}
+
+	// First applyWatchlist resolves uncached hosts.
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("first applyWatchlist() error: %v", err)
+	}
+	initialGithub := resolver.LookupCount("github.com")
+	initialDead := resolver.LookupCount("dead.example.invalid")
+	if initialGithub == 0 || initialDead == 0 {
+		t.Fatalf("expected initial DNS lookups, got github=%d dead=%d", initialGithub, initialDead)
+	}
+
+	// Subsequent applyWatchlist (e.g. rule edit / allow future) should reuse cached and recently failed entries.
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("second applyWatchlist() error: %v", err)
+	}
+	if got := resolver.LookupCount("github.com"); got != initialGithub {
+		t.Fatalf("second applyWatchlist() performed extra DNS lookup for cached host: got %d, want %d", got, initialGithub)
+	}
+	if got := resolver.LookupCount("dead.example.invalid"); got != initialDead {
+		t.Fatalf("second applyWatchlist() performed extra DNS lookup for recently failed host: got %d, want %d", got, initialDead)
+	}
+
+	// Periodic refreshResolvedNetworkState still forces fresh DNS resolution.
+	if err := d.refreshResolvedNetworkState(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("refreshResolvedNetworkState() error: %v", err)
+	}
+	if got := resolver.LookupCount("github.com"); got <= initialGithub {
+		t.Fatalf("refreshResolvedNetworkState() did not refresh cached host: got %d, want > %d", got, initialGithub)
+	}
+	if got := resolver.LookupCount("dead.example.invalid"); got <= initialDead {
+		t.Fatalf("refreshResolvedNetworkState() did not retry failed host: got %d, want > %d", got, initialDead)
+	}
+}
+
+func TestApplyWatchlistResolvesMultipleUncachedHostsConcurrently(t *testing.T) {
+	dir := t.TempDir()
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+
+	hosts := []string{
+		"a.example.test", "b.example.test", "c.example.test", "d.example.test",
+		"e.example.test", "f.example.test", "g.example.test", "h.example.test",
+	}
+	entries := make([]watchlist.WatchlistEntry, 0, len(hosts))
+	for _, h := range hosts {
+		entries = append(entries, watchlist.WatchlistEntry{Destination: h + ":443"})
+	}
+	if err := store.Save(watchlist.Watchlist{Network: entries}); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+
+	d := &Daemon{
+		store:  store,
+		loader: &fakeLoader{},
+		dnsResolver: fakeNetIPResolverFunc(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			time.Sleep(40 * time.Millisecond)
+			return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
+		}),
+		hostnameLookups: newHostnameLookupCache(5 * time.Minute),
+	}
+
+	start := time.Now()
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("applyWatchlist() error: %v", err)
+	}
+	elapsed := time.Since(start)
+	// Sequential would take at least 8 * 2 * 40ms = 640ms; concurrent should finish well under 350ms.
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("applyWatchlist() took %v for 8 hosts, expected concurrent DNS resolution", elapsed)
+	}
+}
+
+func TestApplyWatchlistIncrementalFastFilePatterns(t *testing.T) {
+	dir := t.TempDir()
+	fileA := filepath.Join(dir, "a.secret")
+	fileB := filepath.Join(dir, "b.secret")
+	fileC := filepath.Join(dir, "c.other")
+	if err := os.WriteFile(fileA, []byte("a"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := watchlist.NewStore(filepath.Join(dir, "watchlist.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pattern := filepath.Join(dir, "*.secret")
+	if err := store.Save(watchlist.Watchlist{
+		Files: []watchlist.WatchlistEntry{{Path: pattern}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	loader := &fakeLoader{}
+	d := &Daemon{
+		store:      store,
+		watcher:    watchlist.NewManager(""),
+		loader:     loader,
+		inodeCache: make(map[inodeCacheKey]string),
+	}
+
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("first applyWatchlist() error: %v", err)
+	}
+	if got := d.resolveInodePathFromPath(t, fileA); got != fileA {
+		t.Fatalf("expected fileA in inodeCache, got %q", got)
+	}
+
+	// Create fileB matching existing glob and fileC for a new entry.
+	if err := os.WriteFile(fileB, []byte("b"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileC, []byte("c"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Adding a new entry should resolve fileC incrementally without re-walking existing glob pattern.
+	if _, err := store.AddEntry("files", watchlist.WatchlistEntry{Path: fileC}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.applyWatchlist(store.Get()); err != nil {
+		t.Fatalf("incremental applyWatchlist() error: %v", err)
+	}
+	if got := d.resolveInodePathFromPath(t, fileA); got != fileA {
+		t.Fatalf("expected fileA to remain in inodeCache, got %q", got)
+	}
+	if got := d.resolveInodePathFromPath(t, fileC); got != fileC {
+		t.Fatalf("expected newly added fileC in inodeCache, got %q", got)
+	}
+
+	// Full reload (loadWatchlist) walks all patterns and picks up fileB.
+	if err := d.loadWatchlist(); err != nil {
+		t.Fatalf("loadWatchlist() error: %v", err)
+	}
+	if got := d.resolveInodePathFromPath(t, fileB); got != fileB {
+		t.Fatalf("expected fileB in inodeCache after full loadWatchlist, got %q", got)
+	}
+}
+
+func TestHostnameLookupCacheContainsHostAddrAndSingleAddrNormalize(t *testing.T) {
+	now := time.Unix(1710000000, 0).UTC()
+	cache := newHostnameLookupCache(time.Minute)
+	ip1 := netip.MustParseAddr("140.82.113.3")
+	ip2 := netip.MustParseAddr("140.82.113.4")
+
+	cache.StoreLookup(0, "github.com", []netip.Addr{ip1}, now)
+	cache.StoreDisplayLookup("github.com", []netip.Addr{ip2}, now)
+
+	if !cache.ContainsHostAddr("github.com", ip1, now.Add(time.Second)) {
+		t.Fatal("expected ContainsHostAddr to match trusted IP")
+	}
+	if !cache.ContainsHostAddr("github.com", ip2, now.Add(time.Second)) {
+		t.Fatal("expected ContainsHostAddr to match display IP")
+	}
+	if cache.ContainsHostAddr("github.com", ip1, now.Add(2*time.Minute)) {
+		t.Fatal("expected ContainsHostAddr to reject expired IP")
+	}
+}
+
+func TestHandleProcessExitSkipsProcCheckForUntrackedPID(t *testing.T) {
+	called := false
+	d := &Daemon{
+		taintGraph: taint.NewGraph(taint.DefaultClassifier{}),
+		processHasSurvivingThreads: func(uint32) bool {
+			called = true
+			return false
+		},
+	}
+
+	d.handleProcessExit(99999, 99999, time.Unix(1710000000, 0).UTC())
+	if called {
+		t.Fatal("expected handleProcessExit to skip /proc surviving-thread check for untracked PID")
+	}
+}
+
+func TestRecordExecTaintSkipsParentLookupWhenUntainted(t *testing.T) {
+	called := false
+	d := &Daemon{
+		taintGraph: taint.NewGraph(taint.DefaultClassifier{}),
+		parentPIDLookup: func(uint32) (uint32, error) {
+			called = true
+			return 1, nil
+		},
+	}
+
+	if d.recordExecTaint(12345, "/usr/bin/true", time.Unix(1710000000, 0).UTC()) {
+		t.Fatal("expected recordExecTaint to return false when no process is tainted")
+	}
+	if called {
+		t.Fatal("expected recordExecTaint to skip parentPIDLookup when taintGraph has no live processes")
+	}
+}
+
+func TestPruneMissingDerivedFilesRemovesDeletedDerivedFile(t *testing.T) {
+	dir := t.TempDir()
+	derived := filepath.Join(dir, "derived.tmp")
+	if err := os.WriteFile(derived, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	graph := taint.NewGraph(taint.DefaultClassifier{})
+	now := time.Unix(1710000000, 0).UTC()
+	if _, ok := graph.RecordFileRead(500, 1000, "victor", "login", "/usr/bin/cat", "/home/victor/.aws/credentials", now); !ok {
+		t.Fatal("expected seed file read to taint pid 500")
+	}
+	if _, ok := graph.RecordCreatedFile(500, derived, now); !ok {
+		t.Fatal("expected derived file to be recorded")
+	}
+
+	loader := &fakeLoader{}
+	entry, ok := watchlist.NewManager("").ResolveSinglePath(derived)
+	if !ok {
+		t.Fatal("expected ResolveSinglePath(derived)")
+	}
+	key := newInodeCacheKey(entry.Dev, entry.Inode)
+	d := &Daemon{
+		loader:           loader,
+		taintGraph:       graph,
+		inodeCache:       map[inodeCacheKey]string{key: derived},
+		fastInodes:       map[inodeCacheKey]string{key: derived},
+		backgroundInodes: map[inodeCacheKey]string{},
+	}
+
+	if err := os.Remove(derived); err != nil {
+		t.Fatal(err)
+	}
+
+	d.pruneMissingDerivedFiles()
+
+	if _, exists := d.taintGraph.State().DerivedFiles[derived]; exists {
+		t.Fatal("expected deleted derived file to be pruned from taintGraph")
+	}
+	if _, exists := d.inodeCache[key]; exists {
+		t.Fatal("expected deleted derived file to be removed from inodeCache")
 	}
 }

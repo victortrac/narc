@@ -238,27 +238,6 @@ func networkWatchKey(family uint16, ip string, port uint16) (auditNetworkWatchKe
 	return key, nil
 }
 
-func hostnameWatchKey(host string, port uint16) (auditHostnameWatchKey, error) {
-	host = normalizeHostname(host)
-	if host == "" {
-		return auditHostnameWatchKey{}, fmt.Errorf("empty hostname")
-	}
-
-	key := auditHostnameWatchKey{
-		Port:     port,
-		HostHash: hashHostname(host),
-	}
-	return key, nil
-}
-
-func hostnameWatchPortsKey(host string) (auditHostnameWatchPortsKey, error) {
-	host = normalizeHostname(host)
-	if host == "" {
-		return auditHostnameWatchPortsKey{}, fmt.Errorf("empty hostname")
-	}
-	return auditHostnameWatchPortsKey{HostHash: hashHostname(host)}, nil
-}
-
 func executableHostnamePolicyKey(dev uint32, inode uint64, host string, port uint16) (auditExecutableHostnamePolicyKey, error) {
 	host = normalizeHostname(host)
 	if host == "" {
@@ -352,19 +331,6 @@ func (l *Loader) AddSensitiveInode(dev uint32, inode uint64) error {
 	return l.objs.SensitiveInodes.Update(inodeKey(dev, inode), uint8(1), ebpf.UpdateAny)
 }
 
-// HasSensitiveInode reports whether a sensitive inode entry exists in the BPF map.
-func (l *Loader) HasSensitiveInode(dev uint32, inode uint64) (bool, error) {
-	key := inodeKey(dev, inode)
-	var value uint8
-	if err := l.objs.SensitiveInodes.Lookup(key, &value); err != nil {
-		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
-}
-
 // RemoveSensitiveInode removes a file from the sensitive inodes BPF map.
 func (l *Loader) RemoveSensitiveInode(dev uint32, inode uint64) error {
 	return l.objs.SensitiveInodes.Delete(inodeKey(dev, inode))
@@ -419,6 +385,18 @@ func (l *Loader) SetNetworkPolicy(tgid uint32, family uint16, ip string, port ui
 	return l.objs.NetworkPolicy.Update(key, decision, ebpf.UpdateAny)
 }
 
+// DeleteNetworkPolicy removes a specific outbound network policy entry for a process.
+func (l *Loader) DeleteNetworkPolicy(tgid uint32, family uint16, ip string, port uint16) error {
+	key, err := networkPolicyKey(tgid, family, ip, port)
+	if err != nil {
+		return err
+	}
+	if err := l.objs.NetworkPolicy.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return err
+	}
+	return nil
+}
+
 // SetExecutableNetworkPolicy stores a connect-time network policy keyed by executable identity.
 func (l *Loader) SetExecutableNetworkPolicy(dev uint32, inode uint64, family uint16, ip string, port uint16, decision uint8) error {
 	key, err := executableNetworkPolicyKey(dev, inode, family, ip, port)
@@ -453,49 +431,6 @@ func (l *Loader) DeleteNetworkWatch(family uint16, ip string, port uint16) error
 		return err
 	}
 	return l.objs.NetworkWatchlist.Delete(key)
-}
-
-// SetHostnameWatch marks an exact hostname:port as watched for in-kernel DNS expansion.
-func (l *Loader) SetHostnameWatch(host string, port uint16) error {
-	key, err := hostnameWatchKey(host, port)
-	if err != nil {
-		return err
-	}
-	return l.objs.HostnameWatchlist.Update(key, uint8(1), ebpf.UpdateAny)
-}
-
-// DeleteHostnameWatch removes an exact hostname:port watch template.
-func (l *Loader) DeleteHostnameWatch(host string, port uint16) error {
-	key, err := hostnameWatchKey(host, port)
-	if err != nil {
-		return err
-	}
-	return l.objs.HostnameWatchlist.Delete(key)
-}
-
-// SetHostnameWatchPorts stores the watched port list for a hostname so service-less DNS lookups can materialize concrete watches.
-func (l *Loader) SetHostnameWatchPorts(host string, ports []uint16) error {
-	if len(ports) > MaxHostnamePortPolicies {
-		return fmt.Errorf("too many hostname watch ports for %s: %d > %d", host, len(ports), MaxHostnamePortPolicies)
-	}
-	key, err := hostnameWatchPortsKey(host)
-	if err != nil {
-		return err
-	}
-	value := auditHostnameWatchPortsValue{
-		Count: uint32(len(ports)),
-	}
-	copy(value.Ports[:], ports)
-	return l.objs.HostnameWatchPorts.Update(key, value, ebpf.UpdateAny)
-}
-
-// DeleteHostnameWatchPorts removes the watched port list for a hostname.
-func (l *Loader) DeleteHostnameWatchPorts(host string) error {
-	key, err := hostnameWatchPortsKey(host)
-	if err != nil {
-		return err
-	}
-	return l.objs.HostnameWatchPorts.Delete(key)
 }
 
 // SetExecutableHostnamePolicy stores a kernel-side hostname policy template keyed by executable identity.

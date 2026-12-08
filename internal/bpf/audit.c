@@ -54,20 +54,6 @@ struct network_watch_key {
     __u8 addr[16];
 };
 
-struct hostname_watch_key {
-    __u16 port;
-    __u64 host_hash;
-};
-
-struct hostname_watch_ports_key {
-    __u64 host_hash;
-};
-
-struct hostname_watch_ports_value {
-    __u32 count;
-    __u16 ports[MAX_HOST_PORT_POLICIES];
-};
-
 struct executable_hostname_policy_key {
     __u32 dev;
     __u32 pad;
@@ -243,20 +229,6 @@ struct {
     __type(key, __u64);
     __type(value, struct pending_dns_lookup);
 } pending_dns_lookups SEC(".maps");
-
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 8192);
-    __type(key, struct hostname_watch_key);
-    __type(value, __u8);
-} hostname_watchlist SEC(".maps");
-
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 8192);
-    __type(key, struct hostname_watch_ports_key);
-    __type(value, struct hostname_watch_ports_value);
-} hostname_watch_ports SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -771,13 +743,15 @@ int BPF_PROG(audit_file_open, struct file *file, int ret)
     if (!bpf_map_lookup_elem(&sensitive_inodes, &ikey)) {
         // Synchronously mark regular files written or created by a tainted process
         // as sensitive in-kernel so derived files have zero taint race window.
-        if (!paused && bpf_map_lookup_elem(&tainted_pids, &tgid)) {
+        if (!paused) {
             unsigned int f_flags = BPF_CORE_READ(file, f_flags);
-            umode_t i_mode = BPF_CORE_READ(inode, i_mode);
-            if ((f_flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0 &&
-                (i_mode & S_IFMT) == S_IFREG) {
-                __u8 one = 1;
-                bpf_map_update_elem(&sensitive_inodes, &ikey, &one, BPF_ANY);
+            if ((f_flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0) {
+                umode_t i_mode = BPF_CORE_READ(inode, i_mode);
+                if ((i_mode & S_IFMT) == S_IFREG &&
+                    bpf_map_lookup_elem(&tainted_pids, &tgid)) {
+                    __u8 one = 1;
+                    bpf_map_update_elem(&sensitive_inodes, &ikey, &one, BPF_ANY);
+                }
             }
         }
         return 0;
@@ -843,15 +817,20 @@ int BPF_PROG(audit_file_open, struct file *file, int ret)
     return 0;
 }
 
+static __always_inline void emit_network_event_current(__u64 pid_tgid, __u32 decision, __u16 family, __u16 port, const __u8 addr[16])
+{
+    __u32 uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
+    char comm[16];
+    bpf_get_current_comm(&comm, sizeof(comm));
+    emit_network_event(pid_tgid, uid, decision, family, port, addr, comm);
+}
+
 static __always_inline int check_network_access(__u16 family, __u16 port, const __u8 addr[16], int paused)
 {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 tgid = pid_tgid >> 32;
     if (is_daemon_tgid(tgid))
         return 0;
-    __u32 uid = bpf_get_current_uid_gid() & 0xFFFFFFFF;
-    char comm[16];
-    bpf_get_current_comm(&comm, sizeof(comm));
 
     if (paused) {
         struct network_watch_key watch_key = {
@@ -860,12 +839,11 @@ static __always_inline int check_network_access(__u16 family, __u16 port, const 
         };
         __builtin_memcpy(watch_key.addr, addr, sizeof(watch_key.addr));
         if (bpf_map_lookup_elem(&network_watchlist, &watch_key)) {
-            emit_network_event(pid_tgid, uid, DECISION_ALLOW, family, port, addr, comm);
+            emit_network_event_current(pid_tgid, DECISION_ALLOW, family, port, addr);
         }
         return 0;
     }
 
-    int is_public = family == AF_INET ? is_public_ipv4(addr) : is_public_ipv6(addr);
     struct network_policy_key key = {
         .tgid = tgid,
         .family = family,
@@ -921,11 +899,11 @@ static __always_inline int check_network_access(__u16 family, __u16 port, const 
 
     if (decision) {
         if (*decision == DECISION_ALLOW) {
-            emit_network_event(pid_tgid, uid, DECISION_ALLOW, family, port, addr, comm);
+            emit_network_event_current(pid_tgid, DECISION_ALLOW, family, port, addr);
             return 0;
         }
         if (*decision == DECISION_DENY) {
-            emit_network_event(pid_tgid, uid, DECISION_DENY, family, port, addr, comm);
+            emit_network_event_current(pid_tgid, DECISION_DENY, family, port, addr);
             return -EPERM;
         }
     }
@@ -933,11 +911,12 @@ static __always_inline int check_network_access(__u16 family, __u16 port, const 
     // Check tainted_pids BEFORE audit-only network_watchlist so a watched
     // destination can never allow a tainted process to bypass egress blocking.
     if (bpf_map_lookup_elem(&tainted_pids, &tgid)) {
+        int is_public = family == AF_INET ? is_public_ipv4(addr) : is_public_ipv6(addr);
         if (!is_public) {
-            emit_network_event(pid_tgid, uid, DECISION_ALLOW, family, port, addr, comm);
+            emit_network_event_current(pid_tgid, DECISION_ALLOW, family, port, addr);
             return 0;
         }
-        emit_network_event(pid_tgid, uid, 0, family, port, addr, comm);
+        emit_network_event_current(pid_tgid, 0, family, port, addr);
         return -EPERM;
     }
 
@@ -947,7 +926,7 @@ static __always_inline int check_network_access(__u16 family, __u16 port, const 
     };
     __builtin_memcpy(watch_key.addr, addr, sizeof(watch_key.addr));
     if (bpf_map_lookup_elem(&network_watchlist, &watch_key)) {
-        emit_network_event(pid_tgid, uid, DECISION_ALLOW, family, port, addr, comm);
+        emit_network_event_current(pid_tgid, DECISION_ALLOW, family, port, addr);
         return 0;
     }
 
@@ -1037,6 +1016,8 @@ int BPF_PROG(audit_process_exec, struct task_struct *task, pid_t old_pid, struct
 {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 tgid = pid_tgid >> 32;
+    if (is_daemon_tgid(tgid))
+        return 0;
     struct executable_identity identity = {};
     struct file *file = BPF_CORE_READ(bprm, file);
     if (file) {
@@ -1152,6 +1133,10 @@ SEC("tp_btf/sys_exit")
 int BPF_PROG(audit_sys_exit, struct pt_regs *regs, long ret)
 {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
+    __u32 tgid = pid_tgid >> 32;
+    if (!bpf_map_lookup_elem(&tainted_pids, &tgid))
+        return 0;
+
     struct create_intent *intent = bpf_map_lookup_elem(&pending_creates, &pid_tgid);
     if (!intent)
         return 0;

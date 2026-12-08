@@ -231,6 +231,42 @@ func (c *hostnameLookupCache) lookupHostIn(target map[string]hostLookupRecord, h
 	return out
 }
 
+// ContainsHostAddr reports whether addr is a non-expired cached IP for host
+// in either the trusted or display-only lookup maps.
+func (c *hostnameLookupCache) ContainsHostAddr(host string, addr netip.Addr, when time.Time) bool {
+	host = normalizeObservedHostname(host)
+	addr = addr.Unmap()
+	if host == "" || !addr.IsValid() {
+		return false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.maybePurgeLocked(when)
+	return c.containsHostAddrLocked(c.byHost, host, addr, when) ||
+		c.containsHostAddrLocked(c.byDisplayHost, host, addr, when)
+}
+
+func (c *hostnameLookupCache) containsHostAddrLocked(target map[string]hostLookupRecord, host string, addr netip.Addr, when time.Time) bool {
+	rec, ok := target[host]
+	if !ok {
+		return false
+	}
+	ts, ok := rec.addrs[addr]
+	if !ok {
+		return false
+	}
+	if when.Sub(ts) >= c.ttl {
+		delete(rec.addrs, addr)
+		if len(rec.addrs) == 0 {
+			delete(target, host)
+		}
+		return false
+	}
+	return true
+}
+
 func (c *hostnameLookupCache) MatchProcessIP(pid uint32, ip string, when time.Time) (string, bool) {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
@@ -257,6 +293,17 @@ func (c *hostnameLookupCache) MatchProcessIP(pid uint32, ip string, when time.Ti
 		}
 	}
 	return "", false
+}
+
+// HasPID reports whether pid has any cached per-PID DNS observability entries.
+func (c *hostnameLookupCache) HasPID(pid uint32) bool {
+	if c == nil || pid == 0 {
+		return false
+	}
+	c.mu.Lock()
+	_, ok := c.byPID[pid]
+	c.mu.Unlock()
+	return ok
 }
 
 // RemovePID clears all cached per-PID DNS observability entries for pid.
@@ -389,6 +436,16 @@ func normalizeObservedHostname(host string) string {
 }
 
 func normalizeLookupAddrs(addrs []netip.Addr) []netip.Addr {
+	if len(addrs) == 0 {
+		return nil
+	}
+	if len(addrs) == 1 {
+		addr := addrs[0].Unmap()
+		if !addr.IsValid() {
+			return nil
+		}
+		return []netip.Addr{addr}
+	}
 	seen := make(map[netip.Addr]struct{}, len(addrs))
 	out := make([]netip.Addr, 0, len(addrs))
 	for _, addr := range addrs {

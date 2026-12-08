@@ -74,24 +74,6 @@ type auditExecutableNetworkPolicyKey struct {
 	_      [4]byte
 }
 
-type auditHostnameWatchKey struct {
-	_        structs.HostLayout
-	Port     uint16
-	_        [6]byte
-	HostHash uint64
-}
-
-type auditHostnameWatchPortsKey struct {
-	_        structs.HostLayout
-	HostHash uint64
-}
-
-type auditHostnameWatchPortsValue struct {
-	_     structs.HostLayout
-	Count uint32
-	Ports [8]uint16
-}
-
 type auditInodeKey struct {
 	_     structs.HostLayout
 	Dev   uint32
@@ -145,8 +127,6 @@ const (
 	auditMapExitEvents                     = "exit_events"
 	auditMapFilePolicy                     = "file_policy"
 	auditMapForkEvents                     = "fork_events"
-	auditMapHostnameWatchPorts             = "hostname_watch_ports"
-	auditMapHostnameWatchlist              = "hostname_watchlist"
 	auditMapNetworkEvents                  = "network_events"
 	auditMapNetworkPolicy                  = "network_policy"
 	auditMapNetworkWatchlist               = "network_watchlist"
@@ -238,8 +218,6 @@ type auditMapSpecs struct {
 	ExitEvents                     *ebpf.MapSpec `ebpf:"exit_events"`
 	FilePolicy                     *ebpf.MapSpec `ebpf:"file_policy"`
 	ForkEvents                     *ebpf.MapSpec `ebpf:"fork_events"`
-	HostnameWatchPorts             *ebpf.MapSpec `ebpf:"hostname_watch_ports"`
-	HostnameWatchlist              *ebpf.MapSpec `ebpf:"hostname_watchlist"`
 	NetworkEvents                  *ebpf.MapSpec `ebpf:"network_events"`
 	NetworkPolicy                  *ebpf.MapSpec `ebpf:"network_policy"`
 	NetworkWatchlist               *ebpf.MapSpec `ebpf:"network_watchlist"`
@@ -289,8 +267,6 @@ type auditMaps struct {
 	ExitEvents                     *ebpf.Map `ebpf:"exit_events"`
 	FilePolicy                     *ebpf.Map `ebpf:"file_policy"`
 	ForkEvents                     *ebpf.Map `ebpf:"fork_events"`
-	HostnameWatchPorts             *ebpf.Map `ebpf:"hostname_watch_ports"`
-	HostnameWatchlist              *ebpf.Map `ebpf:"hostname_watchlist"`
 	NetworkEvents                  *ebpf.Map `ebpf:"network_events"`
 	NetworkPolicy                  *ebpf.Map `ebpf:"network_policy"`
 	NetworkWatchlist               *ebpf.Map `ebpf:"network_watchlist"`
@@ -316,8 +292,6 @@ func (m *auditMaps) Close() error {
 		m.ExitEvents,
 		m.FilePolicy,
 		m.ForkEvents,
-		m.HostnameWatchPorts,
-		m.HostnameWatchlist,
 		m.NetworkEvents,
 		m.NetworkPolicy,
 		m.NetworkWatchlist,
