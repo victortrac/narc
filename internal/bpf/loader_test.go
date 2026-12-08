@@ -33,12 +33,31 @@ func TestLoadAndAttach(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = loader.SetPolicy(1234<<32|5678, 1, 12345, DecisionAllow)
+	err = loader.SetPolicy(1234<<32|5678, 1, 12345, DecisionAllowNoTaint)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = loader.SetEnforcementPaused(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = loader.SetEnforcementPaused(false)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	err = loader.DeletePolicy(1234<<32|5678, 1, 12345)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = loader.DeleteFilePoliciesForTGID(1234)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = loader.DeleteNetworkPoliciesForPID(1234)
 	if err != nil {
 		t.Fatal(err)
 	}

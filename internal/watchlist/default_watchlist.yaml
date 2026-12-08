@@ -1,0 +1,596 @@
+# Default NARC watchlist.
+# Embedded into the binary and written to watchlist.yaml on first run.
+# IDs are auto-generated when persisted.
+
+files:
+  # ==========================================================================
+  # SSH, GPG, Age, SOPS, Kerberos, and TLS/NSS keys
+  # ==========================================================================
+  - path: ~/.ssh/**
+  - path: ~/.gnupg/private-keys-v1.d/**
+  - path: ~/.gnupg/openpgp-revocs.d/**
+  - path: ~/.gnupg/secring.gpg
+  - path: ~/.config/sops/age/keys.txt
+  - path: ~/.age/key.txt
+  - path: ~/.pki/nssdb/**
+  - path: /etc/ssh/ssh_host_*_key
+  - path: /etc/ssl/private/**
+  - path: /etc/letsencrypt/live/**
+  - path: /tmp/krb5cc_*
+
+  # ==========================================================================
+  # Cloud providers and SaaS CLIs
+  # ==========================================================================
+  - path: ~/.aws/credentials
+  - path: ~/.aws/config
+  - path: ~/.aws/sso/cache/**
+  - path: ~/.aws/cli/cache/**
+  - path: ~/.config/gcloud/application_default_credentials.json
+  - path: ~/.config/gcloud/credentials.db
+  - path: ~/.config/gcloud/access_tokens.db
+  - path: ~/.config/gcloud/configurations/**
+  - path: ~/.config/gcloud/legacy_credentials/**
+  - path: ~/.gsutil/**
+  - path: ~/.azure/**
+  - path: ~/.oci/**
+  - path: ~/.aliyun/config.json
+  - path: ~/.ibmcloud/config.json
+  - path: ~/.config/scw/config.yaml
+  - path: ~/.config/doctl/config.yaml
+  - path: ~/.config/hcloud/cli.toml
+  - path: ~/.config/linode-cli
+  - path: ~/.vultr-cli.yaml
+  - path: ~/.wrangler/config/default.toml
+  - path: ~/.config/.wrangler/config/default.toml
+  - path: ~/.cloudflared/**
+  - path: ~/.fly/config.yml
+  - path: ~/.heroku/config.json
+  - path: ~/.config/render/cli.yaml
+  - path: ~/.config/vercel/auth.json
+  - path: ~/.local/share/com.vercel.cli/auth.json
+  - path: ~/.config/netlify/config.json
+  - path: ~/.railway/config.json
+  - path: ~/.supabase/access-token
+  - path: ~/.config/stripe/config.toml
+  - path: ~/.config/twilio-cli/config.json
+  - path: ~/.config/configstore/**
+  - path: ~/.config/firebase/**
+  - path: ~/.s3cfg
+  - path: ~/.boto
+  - path: ~/.config/rclone/rclone.conf
+  - path: /var/lib/tailscale/tailscaled.state
+
+  # ==========================================================================
+  # Kubernetes and containers
+  # ==========================================================================
+  - path: ~/.kube/**
+  - path: ~/.config/k9s/**
+  - path: ~/.minikube/profiles/**/client.key
+  - path: ~/.minikube/ca.key
+  - path: ~/.talos/config
+  - path: ~/.config/argocd/config
+  - path: /etc/kubernetes/admin.conf
+  - path: /etc/rancher/k3s/k3s.yaml
+  - path: /var/run/secrets/kubernetes.io/serviceaccount/token
+  - path: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+  - path: ~/.docker/config.json
+  - path: ~/.config/containers/auth.json
+  - path: ~/.config/helm/registry/config.json
+  - path: ~/.config/nerdctl/**
+  - path: ~/.config/skopeo/**
+
+  # ==========================================================================
+  # Package managers
+  # ==========================================================================
+  - path: ~/.npmrc
+  - path: ~/.yarnrc
+  - path: ~/.yarnrc.yml
+  - path: ~/.bunfig.toml
+  - path: ~/.config/pnpm/rc
+  - path: ~/.pypirc
+  - path: ~/.config/pip/pip.conf
+  - path: ~/.config/pypoetry/auth.toml
+  - path: ~/.config/uv/uv.toml
+  - path: ~/.cargo/credentials
+  - path: ~/.cargo/credentials.toml
+  - path: ~/.gem/credentials
+  - path: ~/.bundle/config
+  - path: ~/.m2/settings.xml
+  - path: ~/.m2/settings-security.xml
+  - path: ~/.gradle/gradle.properties
+  - path: ~/.sbt/.credentials
+  - path: ~/.composer/auth.json
+  - path: ~/.config/composer/auth.json
+  - path: ~/.nuget/NuGet/NuGet.Config
+  - path: ~/.hex/hex.config
+  - path: ~/.config/dart/pub-credentials.json
+
+  # ==========================================================================
+  # Git, code forges, and CI tools
+  # ==========================================================================
+  - path: ~/.git-credentials
+  - path: ~/.config/git/credentials
+  - path: ~/.netrc
+  - path: ~/.config/gh/hosts.yml
+  - path: ~/.config/hub
+  - path: ~/.config/glab-cli/config.yml
+  - path: ~/.config/tea/config.yml
+  - path: ~/.config/circleci/cli.yml
+  - path: ~/.config/snyk/snyk.json
+  - path: ~/.sentryclirc
+  - path: ~/.config/sentryclirc
+
+  # ==========================================================================
+  # IaC, secrets managers, password vaults, and keyrings
+  # ==========================================================================
+  - path: ~/.terraform.d/credentials.tfrc.json
+  - path: ~/.pulumi/credentials.json
+  - path: ~/.vault-token
+  - path: ~/.password-store/**
+  - path: ~/.config/op/**
+  - path: ~/.config/1Password/**
+  - path: ~/.config/Bitwarden/**
+  - path: ~/.config/Bitwarden CLI/data.json
+  - path: ~/.config/keepassxc/keepassxc.ini
+  - path: ~/.awsvault/**
+  - path: ~/.config/aws-vault/**
+  - path: ~/.doppler/.doppler.yaml
+  - path: ~/.infisical/**
+  - path: ~/.local/share/keyrings/**
+  - path: ~/.local/share/kwalletd/**
+  - path: ~/.local/share/atuin/key
+  - path: ~/.local/share/atuin/session
+
+  # ==========================================================================
+  # Databases and data tools
+  # ==========================================================================
+  - path: ~/.pgpass
+  - path: ~/.my.cnf
+  - path: ~/.mylogin.cnf
+  - path: ~/.mongodb/mongosh/config
+  - path: ~/.mongorc.js
+  - path: ~/.snowflake/config.toml
+  - path: ~/.snowflake/connections.toml
+  - path: ~/.databrickscfg
+  - path: ~/.local/share/DBeaverData/workspace6/General/.dbeaver/credentials-config.json
+  - path: ~/.config/JetBrains/**/options/security.xml
+
+  # ==========================================================================
+  # AI/LLM and developer tools
+  # ==========================================================================
+  - path: ~/.cache/huggingface/token
+  - path: ~/.huggingface/token
+  - path: ~/.config/wandb/settings
+  - path: ~/.claude/.credentials.json
+  - path: ~/.claude/settings.json
+  - path: ~/.claude.json
+  - path: ~/.codex/auth.json
+  - path: ~/.gemini/oauth_creds.json
+  - path: ~/.config/openai/**
+  - path: ~/.config/anthropic/**
+  - path: ~/.config/github-copilot/hosts.json
+  - path: ~/.config/github-copilot/apps.json
+  - path: ~/.local/share/opencode/auth.json
+  - path: ~/.continue/config.json
+  - path: ~/.continue/config.yaml
+  - path: ~/.cursor/mcp.json
+  - path: ~/.config/ngrok/ngrok.yml
+  - path: ~/.ngrok2/ngrok.yml
+
+  # ==========================================================================
+  # Cryptocurrency wallets (desktop, CLI/Web3, and browser extensions)
+  # ==========================================================================
+  - path: ~/.bitcoin/wallets/**
+  - path: ~/.bitcoin/wallet.dat
+  - path: ~/.litecoin/wallets/**
+  - path: ~/.litecoin/wallet.dat
+  - path: ~/.dogecoin/wallets/**
+  - path: ~/.dogecoin/wallet.dat
+  - path: ~/.dashcore/wallet.dat
+  - path: ~/.zcash/wallet.dat
+  - path: ~/.ethereum/keystore/**
+  - path: ~/.config/solana/**
+  - path: ~/.electrum/wallets/**
+  - path: ~/.sparrow/wallets/**
+  - path: ~/.walletwasabi/client/Wallets/**
+  - path: ~/.monero/**
+  - path: ~/.config/Ledger Live/**
+  - path: ~/.config/@trezor/trezor-suite/**
+  - path: ~/.config/Exodus/**
+  - path: ~/.config/Atomic/**
+  - path: ~/.config/atomic/**
+  - path: ~/.config/Coinomi/**
+  - path: ~/.local/share/Coinomi/**
+  - path: ~/.config/Guarda/**
+  - path: ~/.config/Jaxx/**
+  - path: ~/.config/com.liberty.jaxx/**
+  - path: ~/.local/share/Daedalus/**
+  - path: ~/.local/share/Bisq/**
+  - path: ~/.config/Frame/**
+  - path: ~/.config/Rabby/**
+  - path: ~/.foundry/keystores/**
+  - path: ~/.sui/sui_config/**
+  - path: ~/.aptos/config.yaml
+  - path: ~/.near-credentials/**
+  - path: ~/.tezos-client/secret_keys
+  - path: ~/.starkli-wallets/**
+  - path: ~/.gaiad/keyring-file/**
+  - path: ~/.osmosisd/keyring-file/**
+
+  # Browser extension wallet storage (MetaMask, Phantom, Rabby, Keplr, etc.)
+  - path: ~/.config/google-chrome/*/Local Extension Settings/**
+  - path: ~/.config/chromium/*/Local Extension Settings/**
+  - path: ~/.config/BraveSoftware/Brave-Browser/*/Local Extension Settings/**
+  - path: ~/.config/vivaldi/*/Local Extension Settings/**
+  - path: ~/.config/microsoft-edge/*/Local Extension Settings/**
+  - path: ~/snap/chromium/common/chromium/*/Local Extension Settings/**
+  - path: ~/.var/app/com.google.Chrome/config/google-chrome/*/Local Extension Settings/**
+  - path: ~/.mozilla/firefox/*/storage/default/moz-extension+++*/**
+  - path: ~/snap/firefox/common/.mozilla/firefox/*/storage/default/moz-extension+++*/**
+
+  # ==========================================================================
+  # Browser cookies, saved logins, and session storage
+  # ==========================================================================
+  # Google Chrome
+  - path: ~/.config/google-chrome/Local State
+  - path: ~/.config/google-chrome/*/Cookies
+  - path: ~/.config/google-chrome/*/Network/Cookies
+  - path: ~/.config/google-chrome/*/Login Data
+  - path: ~/.config/google-chrome/*/Login Data For Account
+  - path: ~/.config/google-chrome/*/Web Data
+  - path: ~/.config/google-chrome/*/Local Storage/leveldb/**
+  - path: ~/.config/google-chrome/*/Session Storage/**
+  - path: ~/.var/app/com.google.Chrome/config/google-chrome/Local State
+  - path: ~/.var/app/com.google.Chrome/config/google-chrome/*/Network/Cookies
+  - path: ~/.var/app/com.google.Chrome/config/google-chrome/*/Login Data
+
+  # Chromium (native and Snap)
+  - path: ~/.config/chromium/Local State
+  - path: ~/.config/chromium/*/Cookies
+  - path: ~/.config/chromium/*/Network/Cookies
+  - path: ~/.config/chromium/*/Login Data
+  - path: ~/.config/chromium/*/Web Data
+  - path: ~/.config/chromium/*/Local Storage/leveldb/**
+  - path: ~/snap/chromium/common/chromium/Local State
+  - path: ~/snap/chromium/common/chromium/*/Network/Cookies
+  - path: ~/snap/chromium/common/chromium/*/Login Data
+
+  # Brave
+  - path: ~/.config/BraveSoftware/Brave-Browser/Local State
+  - path: ~/.config/BraveSoftware/Brave-Browser/*/Cookies
+  - path: ~/.config/BraveSoftware/Brave-Browser/*/Network/Cookies
+  - path: ~/.config/BraveSoftware/Brave-Browser/*/Login Data
+  - path: ~/.config/BraveSoftware/Brave-Browser/*/Web Data
+  - path: ~/.config/BraveSoftware/Brave-Browser/*/Local Storage/leveldb/**
+
+  # Vivaldi & Microsoft Edge
+  - path: ~/.config/vivaldi/Local State
+  - path: ~/.config/vivaldi/*/Network/Cookies
+  - path: ~/.config/vivaldi/*/Login Data
+  - path: ~/.config/microsoft-edge/Local State
+  - path: ~/.config/microsoft-edge/*/Network/Cookies
+  - path: ~/.config/microsoft-edge/*/Login Data
+
+  # Firefox (native, Snap, Flatpak) & LibreWolf
+  - path: ~/.mozilla/firefox/*/cookies.sqlite
+  - path: ~/.mozilla/firefox/*/logins.json
+  - path: ~/.mozilla/firefox/*/key4.db
+  - path: ~/.mozilla/firefox/*/cert9.db
+  - path: ~/.mozilla/firefox/*/sessionstore.jsonlz4
+  - path: ~/.mozilla/firefox/*/sessionstore-backups/recovery.jsonlz4
+  - path: ~/.mozilla/firefox/*/webappsstore.sqlite
+  - path: ~/snap/firefox/common/.mozilla/firefox/*/cookies.sqlite
+  - path: ~/snap/firefox/common/.mozilla/firefox/*/logins.json
+  - path: ~/snap/firefox/common/.mozilla/firefox/*/key4.db
+  - path: ~/.var/app/org.mozilla.firefox/.mozilla/firefox/*/cookies.sqlite
+  - path: ~/.var/app/org.mozilla.firefox/.mozilla/firefox/*/logins.json
+  - path: ~/.var/app/org.mozilla.firefox/.mozilla/firefox/*/key4.db
+  - path: ~/.librewolf/*/cookies.sqlite
+  - path: ~/.librewolf/*/logins.json
+  - path: ~/.librewolf/*/key4.db
+
+  # ==========================================================================
+  # Desktop app sessions, messaging, email, and API clients
+  # ==========================================================================
+  - path: ~/.config/Slack/Cookies
+  - path: ~/.config/Slack/Local Storage/leveldb/**
+  - path: ~/.config/discord/Local Storage/leveldb/**
+  - path: ~/.config/discordcanary/Local Storage/leveldb/**
+  - path: ~/.config/discordptb/Local Storage/leveldb/**
+  - path: ~/.config/vesktop/sessionData/Local Storage/leveldb/**
+  - path: ~/.local/share/TelegramDesktop/tdata/**
+  - path: ~/.config/Signal/config.json
+  - path: ~/.config/Signal/sql/db.sqlite
+  - path: ~/.config/Element/Local Storage/leveldb/**
+  - path: ~/.config/Code/User/globalStorage/state.vscdb
+  - path: ~/.config/Cursor/User/globalStorage/state.vscdb
+  - path: ~/.config/Postman/**
+  - path: ~/.config/Insomnia/**
+  - path: ~/.thunderbird/*/logins.json
+  - path: ~/.thunderbird/*/key4.db
+  - path: ~/.thunderbird/*/cookies.sqlite
+  - path: ~/.config/weechat/sec.conf
+
+  # ==========================================================================
+  # Shell and database REPL histories
+  # ==========================================================================
+  - path: ~/.bash_history
+  - path: ~/.zsh_history
+  - path: ~/.local/share/fish/fish_history
+  - path: ~/.psql_history
+  - path: ~/.mysql_history
+  - path: ~/.sqlite_history
+  - path: ~/.rediscli_history
+  - path: ~/.python_history
+  - path: ~/.node_repl_history
+
+  # ==========================================================================
+  # System, VPN, and remote access credentials
+  # ==========================================================================
+  - path: /etc/shadow
+  - path: /etc/gshadow
+  - path: /etc/wireguard/**
+  - path: /etc/NetworkManager/system-connections/**
+  - path: /etc/openvpn/**
+  - path: ~/.openvpn/**
+  - path: ~/.config/openvpn/**
+  - path: ~/.config/filezilla/sitemanager.xml
+  - path: ~/.config/filezilla/recentservers.xml
+  - path: ~/.local/share/remmina/**
+  - path: ~/.config/remmina/**
+  - path: ~/.vnc/passwd
+
+  # ==========================================================================
+  # Project secrets and password databases
+  # ==========================================================================
+  - path: ~/**/.env
+  - path: ~/**/.env.*
+  - path: ~/**/*.tfvars
+  - path: ~/**/terraform.tfstate
+  - path: ~/**/terraform.tfstate.backup
+  - path: ~/**/*.kdbx
+  - path: ~/Downloads/*.pem
+
+network:
+  # Code forges
+  - destination: github.com:443
+  - destination: api.github.com:443
+  - destination: gist.github.com:443
+  - destination: raw.githubusercontent.com:443
+  - destination: gitlab.com:443
+  - destination: bitbucket.org:443
+
+  # Package registries
+  - destination: registry.npmjs.org:443
+  - destination: pypi.org:443
+  - destination: upload.pypi.org:443
+  - destination: crates.io:443
+  - destination: rubygems.org:443
+  - destination: hub.docker.com:443
+
+  # AI APIs
+  - destination: api.openai.com:443
+  - destination: api.anthropic.com:443
+  - destination: generativelanguage.googleapis.com:443
+  - destination: huggingface.co:443
+
+  # Common exfiltration, paste, and tunneling sinks
+  - destination: pastebin.com:443
+  - destination: discord.com:443
+  - destination: api.telegram.org:443
+  - destination: hooks.slack.com:443
+  - destination: webhook.site:443
+  - destination: pipedream.net:443
+  - destination: oastify.com:443
+  - destination: interact.sh:443
+  - destination: trycloudflare.com:443
+  - destination: transfer.sh:443
+  - destination: 0x0.st:443
+  - destination: file.io:443
+  - destination: gofile.io:443
+  - destination: catbox.moe:443
+
+# ============================================================================
+# Default taint-exempt executable rules
+# Allow trusted applications to read their own histories, keyrings, and
+# browser/app profiles without tainting the process.
+# ============================================================================
+executables:
+  # Shells reading their own history files
+  - path: /bin/bash
+    rules:
+      - resource: ~/.bash_history
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/bin/bash
+    rules:
+      - resource: ~/.bash_history
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /bin/zsh
+    rules:
+      - resource: ~/.zsh_history
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/bin/zsh
+    rules:
+      - resource: ~/.zsh_history
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /bin/fish
+    rules:
+      - resource: ~/.local/share/fish/fish_history
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/bin/fish
+    rules:
+      - resource: ~/.local/share/fish/fish_history
+        type: file
+        decision: allow
+        no_taint: true
+
+  # Desktop keyrings
+  - path: /usr/bin/gnome-keyring-daemon
+    rules:
+      - resource: ~/.local/share/keyrings/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/lib/gnome-keyring-daemon
+    rules:
+      - resource: ~/.local/share/keyrings/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/libexec/gnome-keyring-daemon
+    rules:
+      - resource: ~/.local/share/keyrings/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/bin/kwalletd5
+    rules:
+      - resource: ~/.local/share/kwalletd/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/bin/kwalletd6
+    rules:
+      - resource: ~/.local/share/kwalletd/**
+        type: file
+        decision: allow
+        no_taint: true
+
+  # Browsers reading their own profiles (cookies, logins, extension wallets)
+  - path: /opt/google/chrome/chrome
+    rules:
+      - resource: ~/.config/google-chrome/**
+        type: file
+        decision: allow
+        no_taint: true
+      - resource: ~/.var/app/com.google.Chrome/config/google-chrome/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/bin/chromium
+    rules:
+      - resource: ~/.config/chromium/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/lib/chromium/chromium
+    rules:
+      - resource: ~/.config/chromium/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /snap/chromium/*/usr/lib/chromium-browser/chrome
+    rules:
+      - resource: ~/snap/chromium/common/chromium/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /opt/brave.com/brave/brave
+    rules:
+      - resource: ~/.config/BraveSoftware/Brave-Browser/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /opt/vivaldi/vivaldi-bin
+    rules:
+      - resource: ~/.config/vivaldi/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /opt/microsoft/msedge/msedge
+    rules:
+      - resource: ~/.config/microsoft-edge/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/lib/firefox/firefox
+    rules:
+      - resource: ~/.mozilla/firefox/**
+        type: file
+        decision: allow
+        no_taint: true
+      - resource: ~/.var/app/org.mozilla.firefox/.mozilla/firefox/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/lib64/firefox/firefox
+    rules:
+      - resource: ~/.mozilla/firefox/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /snap/firefox/*/usr/lib/firefox/firefox
+    rules:
+      - resource: ~/snap/firefox/common/.mozilla/firefox/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/lib/librewolf/librewolf
+    rules:
+      - resource: ~/.librewolf/**
+        type: file
+        decision: allow
+        no_taint: true
+
+  # Desktop messaging, email, and IDE apps reading their own sessions
+  - path: /usr/lib/slack/slack
+    rules:
+      - resource: ~/.config/Slack/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/share/discord/Discord
+    rules:
+      - resource: ~/.config/discord/**
+        type: file
+        decision: allow
+        no_taint: true
+      - resource: ~/.config/discordcanary/**
+        type: file
+        decision: allow
+        no_taint: true
+      - resource: ~/.config/discordptb/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/bin/telegram-desktop
+    rules:
+      - resource: ~/.local/share/TelegramDesktop/tdata/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /opt/Signal/signal-desktop
+    rules:
+      - resource: ~/.config/Signal/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/share/code/code
+    rules:
+      - resource: ~/.config/Code/User/globalStorage/state.vscdb
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/lib/thunderbird/thunderbird
+    rules:
+      - resource: ~/.thunderbird/**
+        type: file
+        decision: allow
+        no_taint: true
+  - path: /usr/lib64/thunderbird/thunderbird
+    rules:
+      - resource: ~/.thunderbird/**
+        type: file
+        decision: allow
+        no_taint: true
+

@@ -152,3 +152,51 @@ func TestRestoreForBootKeepsLiveProcessesOnSameBoot(t *testing.T) {
 		t.Fatalf("restored executable = %q, want %q", restored.LiveProcesses[3333].Executable, "/usr/bin/python3")
 	}
 }
+
+func TestStorePermissionsAndEmptyBootIDHandling(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "taint-state.json")
+
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore() error: %v", err)
+	}
+
+	now := time.Unix(1710000000, 0).UTC()
+	state := State{
+		BootID: "",
+		LiveProcesses: map[uint32]LiveProcess{
+			300: {PID: 300, Executable: "/usr/bin/c", ProviderTags: []string{"aws"}, FirstSeenAt: now, LastUpdatedAt: now},
+			100: {PID: 100, Executable: "/usr/bin/a", ProviderTags: []string{"ssh"}, FirstSeenAt: now, LastUpdatedAt: now},
+			200: {PID: 200, Executable: "/usr/bin/b", ProviderTags: []string{"gcp"}, FirstSeenAt: now, LastUpdatedAt: now},
+		},
+	}
+	if err := store.Save(state); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat() error: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0600 {
+		t.Fatalf("taint-state.json permissions = %04o, want 0600", perm)
+	}
+
+	restored, err := store.RestoreForBoot("boot-new")
+	if err != nil {
+		t.Fatalf("RestoreForBoot() error: %v", err)
+	}
+	if len(restored.LiveProcesses) != 0 {
+		t.Fatalf("expected stale LiveProcesses with empty BootID to be cleared, got %d", len(restored.LiveProcesses))
+	}
+	if len(restored.HistoricalProcesses) != 3 {
+		t.Fatalf("expected 3 historical processes, got %d", len(restored.HistoricalProcesses))
+	}
+	wantPIDs := []uint32{100, 200, 300}
+	for i, want := range wantPIDs {
+		if restored.HistoricalProcesses[i].PID != want {
+			t.Fatalf("HistoricalProcesses[%d].PID = %d, want %d (sorted)", i, restored.HistoricalProcesses[i].PID, want)
+		}
+	}
+}

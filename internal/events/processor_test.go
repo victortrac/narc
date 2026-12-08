@@ -488,8 +488,11 @@ func TestProcessorRespondedPromptsPruned(t *testing.T) {
 		t.Fatal("prompt should still exist immediately after response")
 	}
 
-	// Wait for TTL, then trigger cleanup via a new event.
+	// Wait for TTL, then trigger cleanup via a new event once the sweep interval elapses.
 	time.Sleep(ttl + 10*time.Millisecond)
+	p.mu.Lock()
+	p.lastSweep = time.Now().Add(-sweepInterval - time.Second)
+	p.mu.Unlock()
 	e2 := makeEvent("/usr/bin/ls", "/etc/shadow")
 	p.HandleEvent(e2)
 
@@ -497,5 +500,238 @@ func TestProcessorRespondedPromptsPruned(t *testing.T) {
 	_, ok = p.GetPrompt(prompts[0].ID)
 	if ok {
 		t.Error("responded prompt should have been pruned after TTL")
+	}
+}
+
+func TestProcessorSweepThrottledAndTriggeredByThreshold(t *testing.T) {
+	eventCh := make(chan Event, 10)
+	ttl := 10 * time.Millisecond
+	p := NewProcessor(eventCh, ttl, 100)
+
+	// Insert an expired dedup entry manually to observe whether sweep runs.
+	p.mu.Lock()
+	p.dedup["expired-key"] = time.Now().Add(-time.Second)
+	p.mu.Unlock()
+
+	// Recording a single event within sweepInterval with small maps must NOT sweep.
+	p.RecordEvent(makeEvent("/usr/bin/cat", "/etc/passwd"))
+	p.mu.RLock()
+	_, stillPresent := p.dedup["expired-key"]
+	p.mu.RUnlock()
+	if !stillPresent {
+		t.Fatal("expected sweep to be skipped within sweepInterval when maps are small")
+	}
+
+	// Exceeding sweepMapThreshold triggers a sweep immediately.
+	p.mu.Lock()
+	for i := 0; i <= sweepMapThreshold; i++ {
+		p.dedup[fmt.Sprintf("k-%d", i)] = time.Now().Add(-time.Second)
+	}
+	p.mu.Unlock()
+
+	p.RecordEvent(makeEvent("/usr/bin/ls", "/etc/passwd"))
+	p.mu.RLock()
+	_, stillPresent = p.dedup["expired-key"]
+	dedupLen := len(p.dedup)
+	p.mu.RUnlock()
+	if stillPresent || dedupLen > 2 {
+		t.Fatalf("expected threshold sweep to prune expired entries, stillPresent=%v len=%d", stillPresent, dedupLen)
+	}
+}
+
+func TestProcessorEventLogCompactsAndClearsSlots(t *testing.T) {
+	eventCh := make(chan Event, 10)
+	p := NewProcessor(eventCh, 5*time.Second, 3)
+
+	for i := 0; i < 6; i++ {
+		e := makeEvent(fmt.Sprintf("/usr/bin/p%d", i), "/etc/secret")
+		e.ProviderTags = []string{"aws"}
+		p.RecordEvent(e)
+	}
+
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.eventLog) != 3 {
+		t.Fatalf("len(eventLog) = %d, want 3", len(p.eventLog))
+	}
+	if p.eventLog[0].Executable != "/usr/bin/p3" || p.eventLog[2].Executable != "/usr/bin/p5" {
+		t.Fatalf("unexpected retained executables: %s .. %s", p.eventLog[0].Executable, p.eventLog[2].Executable)
+	}
+	if cap(p.eventLog) > 3 {
+		full := p.eventLog[:cap(p.eventLog)]
+		if full[3].ID != "" || full[3].ProviderTags != nil {
+			t.Fatalf("expected evicted backing slot to be zeroed, got %+v", full[3])
+		}
+	}
+}
+
+func TestProcessorRespondToPromptAtomicClearsNeedsReviewAndNotifies(t *testing.T) {
+	p := NewProcessor(make(chan Event, 10), 5*time.Second, 100)
+	sub := p.Subscribe()
+
+	recorded, ok := p.RecordEvent(makeEvent("/usr/bin/vim", "/etc/hosts"))
+	if !ok || !recorded.NeedsReview {
+		t.Fatalf("expected recorded denied event needing review, got (%+v, %v)", recorded, ok)
+	}
+	// Drain initial RecordEvent notification.
+	<-sub
+
+	if !p.RespondToPrompt(recorded.ID, "allowed") {
+		t.Fatal("expected first RespondToPrompt to succeed")
+	}
+	select {
+	case <-sub:
+	default:
+		t.Fatal("expected RespondToPrompt to notify subscribers")
+	}
+
+	// NeedsReview must be cleared on eventLog and prompt.
+	ev, found := p.GetEvent(recorded.ID)
+	if !found || ev.NeedsReview || ev.Decision != "allowed" {
+		t.Fatalf("unexpected event after RespondToPrompt: (%+v, %v)", ev, found)
+	}
+	if p.HasUnackedDenies() {
+		t.Fatal("expected HasUnackedDenies=false after RespondToPrompt")
+	}
+
+	// Second RespondToPrompt must fail atomically and not overwrite decision.
+	if p.RespondToPrompt(recorded.ID, "denied") {
+		t.Fatal("expected second RespondToPrompt on already-responded prompt to return false")
+	}
+	ev, _ = p.GetEvent(recorded.ID)
+	if ev.Decision != "allowed" {
+		t.Fatalf("expected decision to stay 'allowed', got %q", ev.Decision)
+	}
+}
+
+func TestProcessorEvictsOrphanedPromptsWithEventLog(t *testing.T) {
+	p := NewProcessor(make(chan Event, 10), 5*time.Second, 5)
+
+	ids := make([]string, 0, 10)
+	for i := 0; i < 10; i++ {
+		e := makeEvent(fmt.Sprintf("/usr/bin/prog%d", i), "/etc/secret")
+		rec, ok := p.RecordEvent(e)
+		if !ok {
+			t.Fatalf("RecordEvent(%d) unexpectedly deduplicated", i)
+		}
+		ids = append(ids, rec.ID)
+	}
+
+	p.mu.RLock()
+	promptCount := len(p.prompts)
+	p.mu.RUnlock()
+	if promptCount != 5 {
+		t.Fatalf("expected prompts map evicted to 5, got %d", promptCount)
+	}
+	for i := 0; i < 5; i++ {
+		if _, ok := p.GetPrompt(ids[i]); ok {
+			t.Errorf("expected evicted event %d prompt to be removed", i)
+		}
+	}
+	for i := 5; i < 10; i++ {
+		if _, ok := p.GetPrompt(ids[i]); !ok {
+			t.Errorf("expected retained event %d prompt to remain", i)
+		}
+	}
+}
+
+func TestProcessorDedupKeyFieldsAndIPv6Normalization(t *testing.T) {
+	p := NewProcessor(make(chan Event, 10), 5*time.Second, 100)
+
+	base := makeEvent("/usr/bin/cat", "/etc/secret")
+	if _, ok := p.RecordEvent(base); !ok {
+		t.Fatal("expected base event recorded")
+	}
+
+	// Different PID -> not deduplicated.
+	diffPID := base
+	diffPID.PID = 9999
+	if _, ok := p.RecordEvent(diffPID); !ok {
+		t.Fatal("expected event with different PID not to be deduplicated")
+	}
+
+	// Different UID -> not deduplicated.
+	diffUID := base
+	diffUID.UID = 0
+	if _, ok := p.RecordEvent(diffUID); !ok {
+		t.Fatal("expected event with different UID not to be deduplicated")
+	}
+
+	// Different Tainted -> not deduplicated.
+	diffTainted := base
+	diffTainted.Tainted = true
+	if _, ok := p.RecordEvent(diffTainted); !ok {
+		t.Fatal("expected event with different Tainted not to be deduplicated")
+	}
+
+	// Different NeedsReview (pre-reviewed vs unreviewed deny) -> not deduplicated.
+	reviewed := base
+	reviewed.ReviewAction = "silence"
+	if _, ok := p.RecordEvent(reviewed); !ok {
+		t.Fatal("expected event with different NeedsReview not to be deduplicated")
+	}
+
+	// Case-insensitive decision -> deduplicated.
+	upperDecision := base
+	upperDecision.Decision = "DENIED"
+	if _, ok := p.RecordEvent(upperDecision); ok {
+		t.Fatal("expected DENIED to deduplicate with denied")
+	}
+
+	// IPv6 DestinationHost bracketed & canonicalized.
+	v6a := makeNetworkEvent("/usr/bin/curl", "", 443)
+	v6a.DestinationHost = "2001:0db8::1"
+	if _, ok := p.RecordEvent(v6a); !ok {
+		t.Fatal("expected first IPv6 event recorded")
+	}
+	v6b := v6a
+	v6b.DestinationHost = "[2001:db8::1]"
+	if _, ok := p.RecordEvent(v6b); ok {
+		t.Fatal("expected equivalent IPv6 DestinationHost forms to deduplicate")
+	}
+	if got := dedupResource(v6a); got != "[2001:db8::1]:443" {
+		t.Fatalf("dedupResource(v6) = %q, want [2001:db8::1]:443", got)
+	}
+}
+
+func TestProcessorDeepCopiesAndUnsubscribe(t *testing.T) {
+	p := NewProcessor(make(chan Event, 10), 5*time.Second, 100)
+
+	sub := p.Subscribe()
+	p.Unsubscribe(sub)
+
+	tags := []string{"aws"}
+	reviewedAt := time.Unix(1710000000, 0).UTC()
+	e := makeEvent("/usr/bin/curl", "/home/alice/.aws/credentials")
+	e.ProviderTags = tags
+	e.ReviewedAt = &reviewedAt
+
+	rec, ok := p.RecordEvent(e)
+	if !ok {
+		t.Fatal("expected event recorded")
+	}
+
+	// Unsubscribed channel must not receive notifications.
+	select {
+	case <-sub:
+		t.Fatal("expected no notification after Unsubscribe")
+	default:
+	}
+
+	// Mutate caller input and returned event; stored event must be unaffected.
+	tags[0] = "mutated"
+	reviewedAt = reviewedAt.Add(time.Hour)
+	rec.ProviderTags[0] = "mutated-return"
+	*rec.ReviewedAt = reviewedAt
+
+	stored, found := p.GetEvent(rec.ID)
+	if !found {
+		t.Fatal("expected stored event")
+	}
+	if stored.ProviderTags[0] != "aws" {
+		t.Fatalf("expected stored ProviderTags[0]=aws, got %q", stored.ProviderTags[0])
+	}
+	if !stored.ReviewedAt.Equal(time.Unix(1710000000, 0).UTC()) {
+		t.Fatalf("expected stored ReviewedAt unchanged, got %v", stored.ReviewedAt)
 	}
 }

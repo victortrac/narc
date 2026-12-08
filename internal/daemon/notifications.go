@@ -2,12 +2,21 @@ package daemon
 
 import (
 	"fmt"
+	"html"
 	"log"
 	"os/exec"
 	"sync"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/victortrac/narc/internal/events"
+)
+
+const (
+	dbusNotificationsName   = "org.freedesktop.Notifications"
+	dbusNotificationsPath   = dbus.ObjectPath("/org/freedesktop/Notifications")
+	dbusDaemonName          = "org.freedesktop.DBus"
+	dbusDaemonPath          = dbus.ObjectPath("/org/freedesktop/DBus")
+	maxTrackedNotifications = 256
 )
 
 type promptNotifier interface {
@@ -17,6 +26,7 @@ type promptNotifier interface {
 
 type notificationTransport interface {
 	SupportsActions() bool
+	SupportsBodyMarkup() bool
 	Notify(summary, body string, actions []string) (uint32, error)
 	SetHandlers(onAction func(uint32, string), onClosed func(uint32))
 	Close() error
@@ -35,8 +45,13 @@ type desktopNotifier struct {
 	openURL          func(string) error
 	policyEditorURL  func() string
 
-	mu      sync.Mutex
-	prompts map[uint32]events.Prompt
+	mu             sync.Mutex
+	prompts        map[uint32]events.Prompt
+	promptOrder    []uint32
+	inFlightNotify int
+	pendingActions map[uint32][]string
+	pendingClosed  map[uint32]struct{}
+	maxPrompts     int
 }
 
 func newDesktopNotifier(
@@ -69,6 +84,9 @@ func newDesktopNotifierWithTransport(
 		openURL:          openURL,
 		policyEditorURL:  policyEditorURL,
 		prompts:          make(map[uint32]events.Prompt),
+		pendingActions:   make(map[uint32][]string),
+		pendingClosed:    make(map[uint32]struct{}),
+		maxPrompts:       maxTrackedNotifications,
 	}
 	if n.openURL == nil {
 		n.openURL = openBrowserURL
@@ -87,7 +105,7 @@ func (n *desktopNotifier) NotifyPrompt(prompt events.Prompt) error {
 		return nil
 	}
 
-	summary, body := promptNotificationContent(prompt)
+	summary, body := promptNotificationContent(prompt, n.transport.SupportsBodyMarkup())
 	var actions []string
 	if n.transport.SupportsActions() {
 		actions = []string{
@@ -98,15 +116,73 @@ func (n *desktopNotifier) NotifyPrompt(prompt events.Prompt) error {
 		}
 	}
 
+	n.mu.Lock()
+	n.inFlightNotify++
+	n.mu.Unlock()
+
 	id, err := n.transport.Notify(summary, body, actions)
+
+	n.mu.Lock()
+	n.inFlightNotify--
 	if err != nil {
+		if n.inFlightNotify == 0 {
+			clear(n.pendingActions)
+			clear(n.pendingClosed)
+		}
+		n.mu.Unlock()
 		return err
 	}
 
-	n.mu.Lock()
-	n.prompts[id] = prompt
+	queuedActions := n.pendingActions[id]
+	delete(n.pendingActions, id)
+	_, wasClosed := n.pendingClosed[id]
+	delete(n.pendingClosed, id)
+
+	if !wasClosed || len(queuedActions) > 0 {
+		n.storePromptLocked(id, prompt)
+	}
+	if n.inFlightNotify == 0 {
+		clear(n.pendingActions)
+		clear(n.pendingClosed)
+	}
 	n.mu.Unlock()
+
+	for _, action := range queuedActions {
+		n.handleAction(id, action)
+	}
+	if wasClosed {
+		n.handleClosed(id)
+	}
 	return nil
+}
+
+func (n *desktopNotifier) storePromptLocked(id uint32, prompt events.Prompt) {
+	limit := n.maxPrompts
+	if limit <= 0 {
+		limit = maxTrackedNotifications
+	}
+	if _, exists := n.prompts[id]; !exists {
+		n.promptOrder = append(n.promptOrder, id)
+	}
+	n.prompts[id] = prompt
+	for len(n.prompts) > limit && len(n.promptOrder) > 0 {
+		oldest := n.promptOrder[0]
+		n.promptOrder[0] = 0
+		n.promptOrder = n.promptOrder[1:]
+		if oldest == id {
+			continue
+		}
+		delete(n.prompts, oldest)
+	}
+	if len(n.promptOrder) > limit*2 {
+		compacted := make([]uint32, 0, len(n.prompts))
+		for _, pid := range n.promptOrder {
+			if _, ok := n.prompts[pid]; ok {
+				compacted = append(compacted, pid)
+			}
+		}
+		n.promptOrder = compacted
+	}
 }
 
 func (n *desktopNotifier) Close() error {
@@ -119,10 +195,14 @@ func (n *desktopNotifier) Close() error {
 func (n *desktopNotifier) handleAction(notificationID uint32, action string) {
 	n.mu.Lock()
 	prompt, ok := n.prompts[notificationID]
-	n.mu.Unlock()
 	if !ok {
+		if n.inFlightNotify > 0 && len(n.pendingActions) < maxTrackedNotifications {
+			n.pendingActions[notificationID] = append(n.pendingActions[notificationID], action)
+		}
+		n.mu.Unlock()
 		return
 	}
+	n.mu.Unlock()
 
 	switch action {
 	case "ack":
@@ -162,11 +242,15 @@ func (n *desktopNotifier) handleAction(notificationID uint32, action string) {
 
 func (n *desktopNotifier) handleClosed(notificationID uint32) {
 	n.mu.Lock()
-	delete(n.prompts, notificationID)
+	if _, ok := n.prompts[notificationID]; ok {
+		delete(n.prompts, notificationID)
+	} else if n.inFlightNotify > 0 && len(n.pendingClosed) < maxTrackedNotifications {
+		n.pendingClosed[notificationID] = struct{}{}
+	}
 	n.mu.Unlock()
 }
 
-func promptNotificationContent(prompt events.Prompt) (string, string) {
+func promptNotificationContent(prompt events.Prompt, escapeMarkup bool) (string, string) {
 	process := prompt.Event.Executable
 	if process == "" {
 		process = prompt.Event.Comm
@@ -175,24 +259,42 @@ func promptNotificationContent(prompt events.Prompt) (string, string) {
 		process = "process"
 	}
 
-	if prompt.Event.Type == events.NetworkConnect || prompt.Event.DestinationIP != "" {
-		return "narc: denied request", fmt.Sprintf("%s was denied connection to %s", process, eventResourceLabel(prompt.Event))
+	resource := eventResourceLabel(prompt.Event)
+	if escapeMarkup {
+		process = html.EscapeString(process)
+		resource = html.EscapeString(resource)
 	}
 
-	return "narc: denied request", fmt.Sprintf("%s was denied access to %s", process, eventResourceLabel(prompt.Event))
+	if prompt.Event.Type == events.NetworkConnect || prompt.Event.DestinationIP != "" {
+		return "narc: denied request", fmt.Sprintf("%s was denied connection to %s", process, resource)
+	}
+
+	return "narc: denied request", fmt.Sprintf("%s was denied access to %s", process, resource)
 }
 
 func openBrowserURL(url string) error {
-	return exec.Command("xdg-open", url).Start()
+	cmd := exec.Command("xdg-open", url)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 type dbusNotificationTransport struct {
-	conn            *dbus.Conn
-	obj             dbus.BusObject
-	signalCh        chan *dbus.Signal
-	done            chan struct{}
-	supportsActions bool
-	handlersOnce    sync.Once
+	conn               *dbus.Conn
+	obj                dbus.BusObject
+	signalCh           chan *dbus.Signal
+	done               chan struct{}
+	supportsActions    bool
+	supportsBodyMarkup bool
+	ownerMu            sync.RWMutex
+	notificationsOwner string
+	handlersOnce       sync.Once
+	closeOnce          sync.Once
+	closeErr           error
 }
 
 func newDBusNotificationTransport() (notificationTransport, error) {
@@ -201,33 +303,56 @@ func newDBusNotificationTransport() (notificationTransport, error) {
 		return nil, err
 	}
 
-	obj := conn.Object("org.freedesktop.Notifications", dbus.ObjectPath("/org/freedesktop/Notifications"))
+	obj := conn.Object(dbusNotificationsName, dbusNotificationsPath)
 	var capabilities []string
 	if err := obj.Call("org.freedesktop.Notifications.GetCapabilities", 0).Store(&capabilities); err != nil {
 		conn.Close()
 		return nil, err
 	}
 
+	var owner string
+	if err := conn.BusObject().Call("org.freedesktop.DBus.GetNameOwner", 0, dbusNotificationsName).Store(&owner); err != nil || owner == "" {
+		conn.Close()
+		if err == nil {
+			err = fmt.Errorf("empty bus owner for %s", dbusNotificationsName)
+		}
+		return nil, err
+	}
+
 	transport := &dbusNotificationTransport{
-		conn:            conn,
-		obj:             obj,
-		signalCh:        make(chan *dbus.Signal, 16),
-		done:            make(chan struct{}),
-		supportsActions: containsCapability(capabilities, "actions"),
+		conn:               conn,
+		obj:                obj,
+		signalCh:           make(chan *dbus.Signal, 16),
+		done:               make(chan struct{}),
+		supportsActions:    containsCapability(capabilities, "actions"),
+		supportsBodyMarkup: containsCapability(capabilities, "body-markup"),
+		notificationsOwner: owner,
 	}
 
 	if err := conn.AddMatchSignal(
-		dbus.WithMatchObjectPath(dbus.ObjectPath("/org/freedesktop/Notifications")),
-		dbus.WithMatchInterface("org.freedesktop.Notifications"),
+		dbus.WithMatchSender(dbusNotificationsName),
+		dbus.WithMatchObjectPath(dbusNotificationsPath),
+		dbus.WithMatchInterface(dbusNotificationsName),
 		dbus.WithMatchMember("ActionInvoked"),
 	); err != nil {
 		conn.Close()
 		return nil, err
 	}
 	if err := conn.AddMatchSignal(
-		dbus.WithMatchObjectPath(dbus.ObjectPath("/org/freedesktop/Notifications")),
-		dbus.WithMatchInterface("org.freedesktop.Notifications"),
+		dbus.WithMatchSender(dbusNotificationsName),
+		dbus.WithMatchObjectPath(dbusNotificationsPath),
+		dbus.WithMatchInterface(dbusNotificationsName),
 		dbus.WithMatchMember("NotificationClosed"),
+	); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if err := conn.AddMatchSignal(
+		dbus.WithMatchSender(dbusDaemonName),
+		dbus.WithMatchObjectPath(dbusDaemonPath),
+		dbus.WithMatchInterface(dbusDaemonName),
+		dbus.WithMatchMember("NameOwnerChanged"),
+		dbus.WithMatchArg(0, dbusNotificationsName),
 	); err != nil {
 		conn.Close()
 		return nil, err
@@ -239,6 +364,22 @@ func newDBusNotificationTransport() (notificationTransport, error) {
 
 func (t *dbusNotificationTransport) SupportsActions() bool {
 	return t.supportsActions
+}
+
+func (t *dbusNotificationTransport) SupportsBodyMarkup() bool {
+	return t.supportsBodyMarkup
+}
+
+func (t *dbusNotificationTransport) currentNotificationsOwner() string {
+	t.ownerMu.RLock()
+	defer t.ownerMu.RUnlock()
+	return t.notificationsOwner
+}
+
+func (t *dbusNotificationTransport) setNotificationsOwner(owner string) {
+	t.ownerMu.Lock()
+	t.notificationsOwner = owner
+	t.ownerMu.Unlock()
 }
 
 func (t *dbusNotificationTransport) Notify(summary, body string, actions []string) (uint32, error) {
@@ -265,6 +406,56 @@ func (t *dbusNotificationTransport) Notify(summary, body string, actions []strin
 	return id, nil
 }
 
+func (t *dbusNotificationTransport) handleSignal(signal *dbus.Signal, onAction func(uint32, string), onClosed func(uint32)) {
+	if signal == nil {
+		return
+	}
+
+	switch signal.Name {
+	case "org.freedesktop.DBus.NameOwnerChanged":
+		if signal.Sender != dbusDaemonName || len(signal.Body) < 3 {
+			return
+		}
+		name, ok := signal.Body[0].(string)
+		if !ok || name != dbusNotificationsName {
+			return
+		}
+		newOwner, ok := signal.Body[2].(string)
+		if !ok {
+			return
+		}
+		t.setNotificationsOwner(newOwner)
+	case "org.freedesktop.Notifications.ActionInvoked":
+		owner := t.currentNotificationsOwner()
+		if owner == "" || signal.Sender != owner || len(signal.Body) < 2 {
+			return
+		}
+		id, ok := signal.Body[0].(uint32)
+		if !ok {
+			return
+		}
+		action, ok := signal.Body[1].(string)
+		if !ok {
+			return
+		}
+		if onAction != nil {
+			go onAction(id, action)
+		}
+	case "org.freedesktop.Notifications.NotificationClosed":
+		owner := t.currentNotificationsOwner()
+		if owner == "" || signal.Sender != owner || len(signal.Body) < 1 {
+			return
+		}
+		id, ok := signal.Body[0].(uint32)
+		if !ok {
+			return
+		}
+		if onClosed != nil {
+			onClosed(id)
+		}
+	}
+}
+
 func (t *dbusNotificationTransport) SetHandlers(onAction func(uint32, string), onClosed func(uint32)) {
 	t.handlersOnce.Do(func() {
 		go func() {
@@ -276,35 +467,7 @@ func (t *dbusNotificationTransport) SetHandlers(onAction func(uint32, string), o
 					if !ok || signal == nil {
 						return
 					}
-
-					switch signal.Name {
-					case "org.freedesktop.Notifications.ActionInvoked":
-						if len(signal.Body) < 2 {
-							continue
-						}
-						id, ok := signal.Body[0].(uint32)
-						if !ok {
-							continue
-						}
-						action, ok := signal.Body[1].(string)
-						if !ok {
-							continue
-						}
-						if onAction != nil {
-							onAction(id, action)
-						}
-					case "org.freedesktop.Notifications.NotificationClosed":
-						if len(signal.Body) < 1 {
-							continue
-						}
-						id, ok := signal.Body[0].(uint32)
-						if !ok {
-							continue
-						}
-						if onClosed != nil {
-							onClosed(id)
-						}
-					}
+					t.handleSignal(signal, onAction, onClosed)
 				}
 			}
 		}()
@@ -312,9 +475,16 @@ func (t *dbusNotificationTransport) SetHandlers(onAction func(uint32, string), o
 }
 
 func (t *dbusNotificationTransport) Close() error {
-	close(t.done)
-	t.conn.RemoveSignal(t.signalCh)
-	return t.conn.Close()
+	t.closeOnce.Do(func() {
+		if t.done != nil {
+			close(t.done)
+		}
+		if t.conn != nil {
+			t.conn.RemoveSignal(t.signalCh)
+			t.closeErr = t.conn.Close()
+		}
+	})
+	return t.closeErr
 }
 
 func containsCapability(capabilities []string, want string) bool {

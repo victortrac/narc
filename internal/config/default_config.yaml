@@ -1,0 +1,40 @@
+# Default NARC daemon configuration.
+# Embedded into the binary and written to config.yaml on first run.
+
+port: 8844
+log_level: info
+
+trusted_dns_servers:
+  - 1.1.1.1:53
+  - 8.8.8.8:53
+  - 9.9.9.9:53
+
+enforcement_paused: false
+watchlist_refresh_seconds: 300
+dns_refresh_seconds: 60
+max_events: 10000
+max_historical_processes: 1000
+
+# Directories pruned during broad recursive (**) watchlist globs unless
+# explicitly targeted by a pattern's static prefix.
+skip_glob_dirs:
+  - .git
+  - node_modules
+  - .npm
+  - .pnpm-store
+  - .cache
+  - .cargo/registry
+  - .rustup
+  - .venv
+  - venv
+  - __pycache__
+  - target
+  - .gradle
+  - .m2/repository
+  - .local/share/Trash
+  - .local/share/containers
+  - .local/share/Steam
+  - .mozilla
+  - .config/google-chrome
+  - .config/chromium
+  - .config/BraveSoftware

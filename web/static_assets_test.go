@@ -536,3 +536,185 @@ func TestStyleCSSIncludesWatchlistJumpHighlightStyles(t *testing.T) {
 		}
 	}
 }
+
+func TestAppJSReadsMutedAlertsFlatResourceSchema(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		"rule.resource_type",
+		"rule.resource_value",
+		"mutedAlertResource",
+		"window.unsilenceMutedAlert",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for muted-alerts schema handling", marker)
+		}
+	}
+}
+
+func TestIndexAndAppJSSupportTaintGraphAndUntaintControls(t *testing.T) {
+	html := readStaticFile(t, "static/index.html")
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		`data-mode="taint"`,
+		`id="taint-live-badge"`,
+		`id="view-taint"`,
+		`id="btn-clear-all-taints"`,
+		`id="taint-processes-tbody"`,
+		`id="taint-files-tbody"`,
+		`id="taint-history-tbody"`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in index.html for Taint Graph view", marker)
+		}
+	}
+
+	for _, marker := range []string{
+		"WORKSPACE_MODES = ['policies', 'audit', 'taint']",
+		"/api/taint",
+		"/api/taint/processes/",
+		"/api/taint/files?path=",
+		"/api/taint/clear",
+		"taint_update",
+		"loadTaint",
+		"untaintProcess",
+		"removeDerivedFile",
+		"clearAllTaints",
+		"trustEventPolicy",
+		"allow_trust",
+		"Will Allow (Trusted)",
+		"Allow &amp; Trust (No Taint)",
+		"Untaint PID ",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for Taint Graph & untaint controls", marker)
+		}
+	}
+
+	if strings.Contains(js, "function renderTaintContext") {
+		t.Fatalf("expected unused dead renderTaintContext function to be removed")
+	}
+}
+
+func TestAppJSSupportsNoTaintRuleOptionAndBadge(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		`id="rule-editor-no-taint"`,
+		"syncRuleEditorNoTaint",
+		"no_taint:",
+		`<span class="wl-rule-status">no-taint</span>`,
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for no_taint rule support", marker)
+		}
+	}
+}
+
+func TestAppJSSupportsWatchPatternGlobAndLaterRulePrecedence(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		"matchesWatchPattern",
+		"globToRegExp",
+		"splitHostPort",
+		"orderB - orderA",
+		"b.sortIndex - a.sortIndex",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for glob matching and later-rule precedence", marker)
+		}
+	}
+}
+
+func TestAppJSBatchesLiveLogUpdatesWithRequestAnimationFrame(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	if !strings.Contains(js, "scheduleLiveUpdate") {
+		t.Fatalf("expected scheduleLiveUpdate helper in app.js")
+	}
+	pattern := regexp.MustCompile(`function scheduleLiveUpdate\(\) \{[\s\S]{0,400}window\.requestAnimationFrame`)
+	if !pattern.MatchString(js) {
+		t.Fatalf("expected scheduleLiveUpdate to coalesce renders via window.requestAnimationFrame")
+	}
+}
+
+func TestStaticAssetsHaveNoInlineEventHandlersOrScripts(t *testing.T) {
+	html := readStaticFile(t, "static/index.html")
+	js := readStaticFile(t, "static/app.js")
+
+	inlineHandlerRe := regexp.MustCompile(`(?i)\bon(click|change|submit|input|load|error|mouseover|focus|blur|keydown|keyup)\s*=`)
+	if match := inlineHandlerRe.FindString(html); match != "" {
+		t.Fatalf("index.html contains inline event handler %q (violates CSP script-src 'self')", match)
+	}
+	if match := inlineHandlerRe.FindString(js); match != "" {
+		t.Fatalf("app.js contains inline event handler %q (violates CSP / DOM XSS)", match)
+	}
+
+	inlineScriptRe := regexp.MustCompile(`(?is)<script[^>]*>[\s\S]*?\S[\s\S]*?</script>`)
+	if match := inlineScriptRe.FindString(html); match != "" {
+		t.Fatalf("index.html contains inline script body %q", match)
+	}
+}
+
+func TestAppJSEscapesHTMLCharsAndCSSSelectors(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	escPattern := regexp.MustCompile(`function esc\(s\) \{[\s\S]{0,300}&amp;[\s\S]{0,100}&lt;[\s\S]{0,100}&gt;[\s\S]{0,100}&quot;[\s\S]{0,100}&#39;`)
+	if !escPattern.MatchString(js) {
+		t.Fatalf("expected esc(s) to escape &, <, >, \", and '")
+	}
+	if !strings.Contains(js, "window.CSS.escape") {
+		t.Fatalf("expected CSS.escape usage for dynamic selectors")
+	}
+	if !strings.Contains(js, "cssEscape(target.entryId)") || !strings.Contains(js, "cssEscape(target.ruleId)") {
+		t.Fatalf("expected scrollToMatchingWatchTarget to escape entryId and ruleId with cssEscape")
+	}
+}
+
+func TestAppJSNormalizesDeniedDecisionForReviewRows(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	pattern := regexp.MustCompile(`function decisionLabel\(decision\) \{[\s\S]{0,300}'denied'[\s\S]{0,40}return 'deny'`)
+	if !pattern.MatchString(js) {
+		t.Fatalf("expected decisionLabel to normalize 'denied' to 'deny' so review actions and .review class render")
+	}
+	allowPattern := regexp.MustCompile(`function decisionLabel\(decision\) \{[\s\S]{0,300}'allowed'[\s\S]{0,40}return 'allow'`)
+	if !allowPattern.MatchString(js) {
+		t.Fatalf("expected decisionLabel to normalize 'allowed' to 'allow'")
+	}
+}
+
+func TestAppJSPreservesRuleOrderAndExpiresOnEditAndUndo(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	editPattern := regexp.MustCompile(`window\.saveRuleEditor = function \(\) \{[\s\S]*?existingRule\.order[\s\S]{0,200}existingRule\.expires`)
+	if !editPattern.MatchString(js) {
+		t.Fatalf("expected saveRuleEditor to preserve existing order and expires fields")
+	}
+	buildPattern := regexp.MustCompile(`function buildRuleRequestBody\(section, rule\) \{[\s\S]{0,800}rule\.order[\s\S]{0,200}rule\.expires`)
+	if !buildPattern.MatchString(js) {
+		t.Fatalf("expected buildRuleRequestBody to preserve order and expires fields for undo helpers")
+	}
+}
+
+func TestAppJSWebSocketReconnectErrorHandlingAndUIStateFixes(t *testing.T) {
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		"evt.code === 1008",
+		"wsHasConnectedOnce",
+		"MAX_STORED_EVENTS = 2000",
+		"function HttpError(",
+		"function ensureOkResponse(",
+		"collapsedSections",
+		"pending.deletePromise",
+		"!liveDecisionMatches(event, decisionFilter)",
+		"appShell.addEventListener('click'",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js", marker)
+		}
+	}
+}

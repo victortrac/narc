@@ -4,7 +4,11 @@ import (
 	"fmt"
 	"os/user"
 	"strconv"
+	"sync"
+	"time"
 )
+
+const actorCacheTTL = 5 * time.Minute
 
 // Actor describes the user identity attached to a process.
 type Actor struct {
@@ -13,9 +17,60 @@ type Actor struct {
 	UserKind string
 }
 
-// ActorForUID resolves a kernel UID into a human-readable identity.
+type cachedActor struct {
+	actor     Actor
+	expiresAt time.Time
+}
+
+type actorTTLCache struct {
+	mu      sync.RWMutex
+	ttl     time.Duration
+	entries map[uint32]cachedActor
+}
+
+var defaultActorCache = &actorTTLCache{
+	ttl:     actorCacheTTL,
+	entries: make(map[uint32]cachedActor),
+}
+
+// ActorForUID resolves a kernel UID into a human-readable identity,
+// caching results in memory for 5 minutes.
 func ActorForUID(uid uint32) Actor {
-	return actorForUIDWith(uid, user.LookupId)
+	return defaultActorCache.getOrLookup(uid, time.Now(), user.LookupId)
+}
+
+func (c *actorTTLCache) getOrLookup(uid uint32, now time.Time, lookupID func(string) (*user.User, error)) Actor {
+	if uid == 0 {
+		return actorForUIDWith(0, nil)
+	}
+
+	c.mu.RLock()
+	entry, ok := c.entries[uid]
+	c.mu.RUnlock()
+	if ok && now.Before(entry.expiresAt) {
+		return entry.actor
+	}
+
+	actor := actorForUIDWith(uid, lookupID)
+
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[uint32]cachedActor)
+	}
+	if len(c.entries) >= 4096 {
+		for k, v := range c.entries {
+			if !now.Before(v.expiresAt) {
+				delete(c.entries, k)
+			}
+		}
+	}
+	c.entries[uid] = cachedActor{
+		actor:     actor,
+		expiresAt: now.Add(c.ttl),
+	}
+	c.mu.Unlock()
+
+	return actor
 }
 
 func actorForUIDWith(uid uint32, lookupID func(string) (*user.User, error)) Actor {

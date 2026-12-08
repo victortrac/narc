@@ -6,12 +6,23 @@ import (
 	"io/fs"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/victortrac/narc/internal/auth"
 	"github.com/victortrac/narc/internal/events"
 	"github.com/victortrac/narc/internal/review"
 	"github.com/victortrac/narc/internal/watchlist"
 	"github.com/victortrac/narc/web"
+)
+
+const (
+	contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; frame-ancestors 'none'"
+
+	serverReadHeaderTimeout = 5 * time.Second
+	serverReadTimeout       = 15 * time.Second
+	serverWriteTimeout      = 30 * time.Second
+	serverIdleTimeout       = 60 * time.Second
+	serverShutdownTimeout   = 5 * time.Second
 )
 
 // Server is the HTTP API server for the NARC daemon.
@@ -125,8 +136,20 @@ func (s *Server) Handler() http.Handler {
 		case strings.HasPrefix(path, "/api/events/") && strings.HasSuffix(path, "/allow") && method == http.MethodPost:
 			s.handlers.ApproveEvent(w, r)
 
+		case strings.HasPrefix(path, "/api/events/") && strings.HasSuffix(path, "/trust") && method == http.MethodPost:
+			s.handlers.TrustEvent(w, r)
+
 		case path == "/api/taint" && method == http.MethodGet:
 			s.handlers.ListTaint(w, r)
+
+		case strings.HasPrefix(path, "/api/taint/processes/") && method == http.MethodDelete:
+			s.handlers.UntaintProcess(w, r)
+
+		case path == "/api/taint/files" && method == http.MethodDelete:
+			s.handlers.RemoveDerivedFile(w, r)
+
+		case path == "/api/taint/clear" && method == http.MethodPost:
+			s.handlers.ClearTaint(w, r)
 
 		// Prompt endpoints
 		case path == "/api/prompts" && method == http.MethodGet:
@@ -162,9 +185,11 @@ func (s *Server) Handler() http.Handler {
 			s.handlers.AddWatchlistEntry(w, r, section)
 		case strings.HasPrefix(path, "/api/watchlist/") && method == http.MethodDelete:
 			parts := strings.SplitN(strings.TrimPrefix(path, "/api/watchlist/"), "/", 2)
-			if len(parts) == 2 {
-				s.handlers.RemoveWatchlistEntry(w, r, parts[0], parts[1])
+			if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+				http.Error(w, "invalid watchlist entry path", http.StatusBadRequest)
+				return
 			}
+			s.handlers.RemoveWatchlistEntry(w, r, parts[0], parts[1])
 
 		default:
 			http.NotFound(w, r)
@@ -176,6 +201,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/api/events", authMiddleware(apiHandler))
 	mux.Handle("/api/events/", authMiddleware(apiHandler))
 	mux.Handle("/api/taint", authMiddleware(apiHandler))
+	mux.Handle("/api/taint/", authMiddleware(apiHandler))
 	mux.Handle("/api/prompts", authMiddleware(apiHandler))
 	mux.Handle("/api/prompts/", authMiddleware(apiHandler))
 	mux.Handle("/api/settings", authMiddleware(apiHandler))
@@ -190,7 +216,27 @@ func (s *Server) Handler() http.Handler {
 		fileServer.ServeHTTP(w, r)
 	}))
 
-	return mux
+	return securityHeadersMiddleware(loopbackHostMiddleware(mux))
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", contentSecurityPolicy)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func loopbackHostMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func matchWatchlistRulesReorderPath(path string) bool {
@@ -216,6 +262,14 @@ func parseWatchlistRulesPath(path string) (section, entryID string) {
 // Hub returns the WebSocket hub.
 func (s *Server) Hub() *Hub {
 	return s.hub
+}
+
+// SetTaintActions configures callbacks for live taint management endpoints.
+func (s *Server) SetTaintActions(untaintProcess func(pid uint32) (bool, error), removeDerivedFile func(path string) (bool, error), clearTaint func() error) {
+	if s == nil || s.handlers == nil {
+		return
+	}
+	s.handlers.SetTaintActions(untaintProcess, removeDerivedFile, clearTaint)
 }
 
 func (s *Server) BroadcastSettings() error {
@@ -245,15 +299,28 @@ func (s *Server) AllowDeniedEvent(eventID string) error {
 	return s.handlers.AllowDeniedEvent(eventID)
 }
 
+func (s *Server) newHTTPServer() *http.Server {
+	addr := fmt.Sprintf("127.0.0.1:%d", s.port)
+	return &http.Server{
+		Addr:              addr,
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: serverReadHeaderTimeout,
+		ReadTimeout:       serverReadTimeout,
+		WriteTimeout:      serverWriteTimeout,
+		IdleTimeout:       serverIdleTimeout,
+	}
+}
+
 // Start starts the HTTP server on 127.0.0.1:port. It blocks until the context
 // is cancelled, at which point the server is gracefully shut down.
 func (s *Server) Start(ctx context.Context) error {
-	addr := fmt.Sprintf("127.0.0.1:%d", s.port)
-	srv := &http.Server{Addr: addr, Handler: s.Handler()}
+	srv := s.newHTTPServer()
 
 	go func() {
 		<-ctx.Done()
-		srv.Shutdown(context.Background())
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), serverShutdownTimeout)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
 	}()
 
 	err := srv.ListenAndServe()

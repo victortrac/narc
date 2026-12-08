@@ -51,6 +51,7 @@
             <div class="mode-tabs" aria-label="Workspace views">
               <button type="button" class="mode-tab active" data-mode="policies">Watchlist</button>
               <button type="button" class="mode-tab" data-mode="audit">Audit Search</button>
+              <button type="button" class="mode-tab" data-mode="taint">Taint Graph <span id="taint-live-badge" class="badge" hidden>0</span></button>
             </div>
           </div>
         </div>
@@ -165,6 +166,101 @@
             </div>
             <div id="audit-empty" class="empty-state">Loading&hellip;</div>
           </section>
+        </section>
+
+        <section id="view-taint" class="workspace-view" hidden>
+          <section class="panel taint-summary-panel">
+            <div class="panel-header taint-header">
+              <div>
+                <h3>Taint Graph</h3>
+                <p class="panel-copy">Inspect live tainted processes, derived watched files, and recent taint history. Untaint processes or remove derived files without restarting NARC.</p>
+                <div id="taint-summary-counts" class="taint-summary-chips"></div>
+              </div>
+              <div class="taint-header-actions">
+                <button type="button" id="btn-clear-all-taints" class="btn btn-deny" disabled>Clear All Taints</button>
+              </div>
+            </div>
+          </section>
+
+          <div class="taint-sections">
+            <section class="panel taint-panel">
+              <div class="panel-header panel-header-compact">
+                <div>
+                  <h3>Live Tainted Processes</h3>
+                  <p class="panel-copy">Active processes currently carrying sensitive file taint.</p>
+                </div>
+                <span id="taint-processes-count" class="badge">0</span>
+              </div>
+              <div class="table-wrap">
+                <table id="taint-processes-table" class="data-table taint-table">
+                  <thead>
+                    <tr>
+                      <th>Process</th>
+                      <th>User</th>
+                      <th>Tags</th>
+                      <th>Reason</th>
+                      <th>Since</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="taint-processes-tbody"></tbody>
+                </table>
+              </div>
+              <div id="taint-processes-empty" class="empty-state">No live tainted processes</div>
+            </section>
+
+            <section class="panel taint-panel">
+              <div class="panel-header panel-header-compact">
+                <div>
+                  <h3>Derived Watched Files</h3>
+                  <p class="panel-copy">Files written by tainted processes that automatically inherit watchlist monitoring.</p>
+                </div>
+                <span id="taint-files-count" class="badge">0</span>
+              </div>
+              <div class="table-wrap">
+                <table id="taint-files-table" class="data-table taint-table">
+                  <thead>
+                    <tr>
+                      <th>File Path</th>
+                      <th>Created By</th>
+                      <th>Tags</th>
+                      <th>Reason</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="taint-files-tbody"></tbody>
+                </table>
+              </div>
+              <div id="taint-files-empty" class="empty-state">No derived watched files</div>
+            </section>
+
+            <section class="panel taint-panel">
+              <details id="taint-history-details" class="taint-history-details">
+                <summary class="taint-history-summary">
+                  <span>Recent Taint History</span>
+                  <span id="taint-history-count" class="badge">0</span>
+                </summary>
+                <div class="taint-history-body">
+                  <div class="table-wrap">
+                    <table id="taint-history-table" class="data-table taint-table taint-table-compact">
+                      <thead>
+                        <tr>
+                          <th>Process</th>
+                          <th>User</th>
+                          <th>Tags</th>
+                          <th>Reason</th>
+                          <th>First Seen</th>
+                          <th>Last Updated</th>
+                        </tr>
+                      </thead>
+                      <tbody id="taint-history-tbody"></tbody>
+                    </table>
+                  </div>
+                  <div id="taint-history-empty" class="empty-state">No recent taint history</div>
+                </div>
+              </details>
+            </section>
+          </div>
         </section>
 
       </section>

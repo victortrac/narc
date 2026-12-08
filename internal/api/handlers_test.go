@@ -3,11 +3,15 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +20,13 @@ import (
 	"github.com/victortrac/narc/internal/taint"
 	"github.com/victortrac/narc/internal/watchlist"
 )
+
+func newTestRequest(method, target string, body io.Reader) *http.Request {
+	if strings.HasPrefix(target, "/") {
+		target = "http://127.0.0.1:8844" + target
+	}
+	return httptest.NewRequest(method, target, body)
+}
 
 func setupTestServer(t *testing.T) *Server {
 	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
@@ -57,7 +68,7 @@ func TestAddWatchlistEntry(t *testing.T) {
 	}
 	bodyJSON, _ := json.Marshal(entry)
 
-	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req := newTestRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -88,7 +99,7 @@ func TestAddWatchlistNetworkEntry(t *testing.T) {
 	}
 	bodyJSON, _ := json.Marshal(entry)
 
-	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/network", bytes.NewReader(bodyJSON))
+	req := newTestRequest(http.MethodPost, "/api/watchlist/network", bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -114,7 +125,7 @@ func TestRemoveWatchlistEntry(t *testing.T) {
 	// Add an entry first
 	entry := watchlist.WatchlistEntry{Path: "/tmp/test"}
 	bodyJSON, _ := json.Marshal(entry)
-	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req := newTestRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -128,7 +139,7 @@ func TestRemoveWatchlistEntry(t *testing.T) {
 	json.NewDecoder(w.Body).Decode(&created)
 
 	// Delete it
-	req2 := httptest.NewRequest(http.MethodDelete, "/api/watchlist/files/"+created.ID, nil)
+	req2 := newTestRequest(http.MethodDelete, "/api/watchlist/files/"+created.ID, nil)
 	req2.Header.Set("Authorization", authHeader())
 	w2 := httptest.NewRecorder()
 	handler.ServeHTTP(w2, req2)
@@ -145,7 +156,7 @@ func TestAddRuleToEntry(t *testing.T) {
 	// Add an entry
 	entry := watchlist.WatchlistEntry{Path: "/etc/passwd"}
 	bodyJSON, _ := json.Marshal(entry)
-	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req := newTestRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -160,7 +171,7 @@ func TestAddRuleToEntry(t *testing.T) {
 		Decision:   "allow",
 	}
 	ruleJSON, _ := json.Marshal(rule)
-	req2 := httptest.NewRequest(http.MethodPost, "/api/watchlist/files/"+created.ID+"/rules", bytes.NewReader(ruleJSON))
+	req2 := newTestRequest(http.MethodPost, "/api/watchlist/files/"+created.ID+"/rules", bytes.NewReader(ruleJSON))
 	req2.Header.Set("Authorization", authHeader())
 	req2.Header.Set("Content-Type", "application/json")
 	w2 := httptest.NewRecorder()
@@ -192,7 +203,7 @@ srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
 
 	entry := watchlist.WatchlistEntry{Path: "/etc/passwd"}
 	bodyJSON, _ := json.Marshal(entry)
-	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req := newTestRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -213,7 +224,7 @@ func TestUpdateRule(t *testing.T) {
 	// Add entry + rule
 	entry := watchlist.WatchlistEntry{Path: "/etc/passwd"}
 	bodyJSON, _ := json.Marshal(entry)
-	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req := newTestRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -224,7 +235,7 @@ func TestUpdateRule(t *testing.T) {
 
 	rule := watchlist.Rule{Executable: "/usr/bin/cat", Decision: "allow"}
 	ruleJSON, _ := json.Marshal(rule)
-	req2 := httptest.NewRequest(http.MethodPost, "/api/watchlist/files/"+created.ID+"/rules", bytes.NewReader(ruleJSON))
+	req2 := newTestRequest(http.MethodPost, "/api/watchlist/files/"+created.ID+"/rules", bytes.NewReader(ruleJSON))
 	req2.Header.Set("Authorization", authHeader())
 	req2.Header.Set("Content-Type", "application/json")
 	w2 := httptest.NewRecorder()
@@ -236,7 +247,7 @@ func TestUpdateRule(t *testing.T) {
 	// Update the rule
 	updatedRule := watchlist.Rule{Executable: "/usr/bin/cat", Decision: "deny"}
 	updatedJSON, _ := json.Marshal(updatedRule)
-	req3 := httptest.NewRequest(http.MethodPut, "/api/watchlist/rules/"+createdRule.ID, bytes.NewReader(updatedJSON))
+	req3 := newTestRequest(http.MethodPut, "/api/watchlist/rules/"+createdRule.ID, bytes.NewReader(updatedJSON))
 	req3.Header.Set("Authorization", authHeader())
 	req3.Header.Set("Content-Type", "application/json")
 	w3 := httptest.NewRecorder()
@@ -254,7 +265,7 @@ func TestRemoveRule(t *testing.T) {
 	// Add entry + rule
 	entry := watchlist.WatchlistEntry{Path: "/etc/passwd"}
 	bodyJSON, _ := json.Marshal(entry)
-	req := httptest.NewRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
+	req := newTestRequest(http.MethodPost, "/api/watchlist/files", bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -265,7 +276,7 @@ func TestRemoveRule(t *testing.T) {
 
 	rule := watchlist.Rule{Executable: "/usr/bin/cat", Decision: "deny"}
 	ruleJSON, _ := json.Marshal(rule)
-	req2 := httptest.NewRequest(http.MethodPost, "/api/watchlist/files/"+created.ID+"/rules", bytes.NewReader(ruleJSON))
+	req2 := newTestRequest(http.MethodPost, "/api/watchlist/files/"+created.ID+"/rules", bytes.NewReader(ruleJSON))
 	req2.Header.Set("Authorization", authHeader())
 	req2.Header.Set("Content-Type", "application/json")
 	w2 := httptest.NewRecorder()
@@ -275,7 +286,7 @@ func TestRemoveRule(t *testing.T) {
 	json.NewDecoder(w2.Body).Decode(&createdRule)
 
 	// Remove the rule
-	req3 := httptest.NewRequest(http.MethodDelete, "/api/watchlist/rules/"+createdRule.ID, nil)
+	req3 := newTestRequest(http.MethodDelete, "/api/watchlist/rules/"+createdRule.ID, nil)
 	req3.Header.Set("Authorization", authHeader())
 	w3 := httptest.NewRecorder()
 	handler.ServeHTTP(w3, req3)
@@ -291,7 +302,7 @@ func TestListEvents(t *testing.T) {
 	srv := setupTestServer(t)
 	handler := srv.Handler()
 
-	req := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+	req := newTestRequest(http.MethodGet, "/api/events", nil)
 	req.Header.Set("Authorization", authHeader())
 	w := httptest.NewRecorder()
 
@@ -344,7 +355,7 @@ func TestListTaint(t *testing.T) {
 srv, _ := setupTestServerWithHooks(t, nil, nil, snapshot, nil, nil, nil)
 	handler := srv.Handler()
 
-	req := httptest.NewRequest(http.MethodGet, "/api/taint", nil)
+	req := newTestRequest(http.MethodGet, "/api/taint", nil)
 	req.Header.Set("Authorization", authHeader())
 	w := httptest.NewRecorder()
 
@@ -390,7 +401,7 @@ func TestListEventsIncludesUserIdentity(t *testing.T) {
 	}
 	srv.processor.RecordEvent(event)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+	req := newTestRequest(http.MethodGet, "/api/events", nil)
 	req.Header.Set("Authorization", authHeader())
 	w := httptest.NewRecorder()
 
@@ -428,7 +439,7 @@ func TestRespondToPrompt(t *testing.T) {
 	srv.processor.HandleEvent(e)
 
 	// Get pending prompts
-	req := httptest.NewRequest(http.MethodGet, "/api/prompts", nil)
+	req := newTestRequest(http.MethodGet, "/api/prompts", nil)
 	req.Header.Set("Authorization", authHeader())
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
@@ -452,7 +463,7 @@ func TestRespondToPrompt(t *testing.T) {
 	decision := map[string]string{"decision": "allow"}
 	decisionJSON, _ := json.Marshal(decision)
 
-	req2 := httptest.NewRequest(http.MethodPost,
+	req2 := newTestRequest(http.MethodPost,
 		"/api/prompts/"+promptID+"/respond",
 		bytes.NewReader(decisionJSON))
 	req2.Header.Set("Authorization", authHeader())
@@ -486,8 +497,8 @@ srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 	if err := srv.RespondToPromptDecision(prompts[0].ID, "allow"); err != nil {
 		t.Fatalf("first RespondToPromptDecision() error: %v", err)
 	}
-	if err := srv.RespondToPromptDecision(prompts[0].ID, "deny"); err != nil {
-		t.Fatalf("second RespondToPromptDecision() error: %v", err)
+	if err := srv.RespondToPromptDecision(prompts[0].ID, "deny"); !errors.Is(err, ErrPromptAlreadyResponded) {
+		t.Fatalf("second RespondToPromptDecision() error = %v, want ErrPromptAlreadyResponded", err)
 	}
 
 	// The first "allow" should have created a rule; the second call should be ignored
@@ -512,7 +523,7 @@ func TestUnauthorizedRequest(t *testing.T) {
 	srv := setupTestServer(t)
 	handler := srv.Handler()
 
-	req := httptest.NewRequest(http.MethodGet, "/api/events", nil)
+	req := newTestRequest(http.MethodGet, "/api/events", nil)
 	// No Authorization header
 	w := httptest.NewRecorder()
 
@@ -527,7 +538,7 @@ func TestListPromptsEmpty(t *testing.T) {
 	srv := setupTestServer(t)
 	handler := srv.Handler()
 
-	req := httptest.NewRequest(http.MethodGet, "/api/prompts", nil)
+	req := newTestRequest(http.MethodGet, "/api/prompts", nil)
 	req.Header.Set("Authorization", authHeader())
 	w := httptest.NewRecorder()
 
@@ -553,7 +564,7 @@ func TestListSettings(t *testing.T) {
 	srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, func() bool { return true }, nil)
 	handler := srv.Handler()
 
-	req := httptest.NewRequest(http.MethodGet, "/api/settings", nil)
+	req := newTestRequest(http.MethodGet, "/api/settings", nil)
 	req.Header.Set("Authorization", authHeader())
 	w := httptest.NewRecorder()
 
@@ -600,7 +611,7 @@ func TestUpdateSettingsPersistsWatchlistAndReloads(t *testing.T) {
 	}
 	bodyJSON, _ := json.Marshal(body)
 
-	req := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader(bodyJSON))
+	req := newTestRequest(http.MethodPut, "/api/settings", bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -638,7 +649,7 @@ func TestUpdateSettingsUpdatesEnforcementPauseWithoutReplacingWatchlist(t *testi
 		"enforcement_paused": true,
 	})
 
-	req := httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewReader(bodyJSON))
+	req := newTestRequest(http.MethodPut, "/api/settings", bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -684,7 +695,7 @@ srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 	decision := map[string]string{"decision": "allow_once"}
 	decisionJSON, _ := json.Marshal(decision)
 
-	req := httptest.NewRequest(http.MethodPost,
+	req := newTestRequest(http.MethodPost,
 		"/api/prompts/"+promptID+"/respond",
 		bytes.NewReader(decisionJSON))
 	req.Header.Set("Authorization", authHeader())
@@ -731,7 +742,7 @@ srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 	}
 
 	decisionJSON, _ := json.Marshal(map[string]string{"decision": "allow"})
-	req := httptest.NewRequest(http.MethodPost,
+	req := newTestRequest(http.MethodPost,
 		"/api/prompts/"+prompts[0].ID+"/respond",
 		bytes.NewReader(decisionJSON))
 	req.Header.Set("Authorization", authHeader())
@@ -773,7 +784,7 @@ srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 	}
 
 	decisionJSON, _ := json.Marshal(map[string]string{"decision": "allow"})
-	req := httptest.NewRequest(http.MethodPost,
+	req := newTestRequest(http.MethodPost,
 		"/api/prompts/"+prompts[0].ID+"/respond",
 		bytes.NewReader(decisionJSON))
 	req.Header.Set("Authorization", authHeader())
@@ -812,7 +823,7 @@ srv, _ := setupTestServerWithHooks(t, nil, nil, nil, func(e events.Event) {
 		t.Fatal("expected denied event")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/ack", bytes.NewReader([]byte(`{}`)))
+	req := newTestRequest(http.MethodPost, "/api/events/"+recorded.ID+"/ack", bytes.NewReader([]byte(`{}`)))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -851,7 +862,7 @@ srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 		t.Fatal("expected denied event")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/silence", bytes.NewReader([]byte(`{}`)))
+	req := newTestRequest(http.MethodPost, "/api/events/"+recorded.ID+"/silence", bytes.NewReader([]byte(`{}`)))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -883,7 +894,7 @@ srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 		t.Fatalf("AddExact(second) error: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodGet, "/api/muted-alerts", nil)
+	req := newTestRequest(http.MethodGet, "/api/muted-alerts", nil)
 	req.Header.Set("Authorization", authHeader())
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
@@ -919,7 +930,7 @@ srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 		t.Fatalf("AddExact() error: %v", err)
 	}
 
-	req := httptest.NewRequest(http.MethodDelete, "/api/muted-alerts?id="+rule.ID, nil)
+	req := newTestRequest(http.MethodDelete, "/api/muted-alerts?id="+rule.ID, nil)
 	req.Header.Set("Authorization", authHeader())
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
@@ -957,7 +968,7 @@ srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 		t.Fatal("expected denied event")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/allow", bytes.NewReader([]byte(`{}`)))
+	req := newTestRequest(http.MethodPost, "/api/events/"+recorded.ID+"/allow", bytes.NewReader([]byte(`{}`)))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -1001,7 +1012,7 @@ srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 		t.Fatal("expected event to be recorded")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/allow", bytes.NewReader([]byte(`{}`)))
+	req := newTestRequest(http.MethodPost, "/api/events/"+recorded.ID+"/allow", bytes.NewReader([]byte(`{}`)))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -1054,7 +1065,7 @@ srv, dir := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 		t.Fatal("expected event to be recorded")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/silence", bytes.NewReader([]byte(`{}`)))
+	req := newTestRequest(http.MethodPost, "/api/events/"+recorded.ID+"/silence", bytes.NewReader([]byte(`{}`)))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -1098,7 +1109,7 @@ srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	}
 
 	bodyJSON, _ := json.Marshal(map[string]string{"mode": "temporary"})
-	req := httptest.NewRequest(http.MethodPost,
+	req := newTestRequest(http.MethodPost,
 		"/api/events/"+recorded.ID+"/approve",
 		bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
@@ -1142,7 +1153,7 @@ srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 	}
 
 	bodyJSON, _ := json.Marshal(map[string]string{"mode": "permanent"})
-	req := httptest.NewRequest(http.MethodPost,
+	req := newTestRequest(http.MethodPost,
 		"/api/events/"+recorded.ID+"/approve",
 		bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
@@ -1191,7 +1202,7 @@ srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
 	}
 
 	bodyJSON, _ := json.Marshal(map[string]string{"mode": "temporary"})
-	req := httptest.NewRequest(http.MethodPost,
+	req := newTestRequest(http.MethodPost,
 		"/api/events/"+recorded.ID+"/approve",
 		bytes.NewReader(bodyJSON))
 	req.Header.Set("Authorization", authHeader())
@@ -1236,7 +1247,7 @@ srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 		t.Fatal("expected event to be recorded")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
+	req := newTestRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -1273,7 +1284,7 @@ srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 		t.Fatal("expected denied event to be recorded")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
+	req := newTestRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -1312,7 +1323,7 @@ srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 		t.Fatal("expected event to be recorded")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
+	req := newTestRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -1351,7 +1362,7 @@ srv, _ := setupTestServerWithHooks(t, nil, nil, nil, nil, nil, nil)
 		t.Fatal("expected event to be recorded")
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
+	req := newTestRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte("{}")))
 	req.Header.Set("Authorization", authHeader())
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -1396,7 +1407,7 @@ srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 	}
 
 	decisionJSON, _ := json.Marshal(map[string]string{"decision": "deny"})
-	req := httptest.NewRequest(http.MethodPost,
+	req := newTestRequest(http.MethodPost,
 		"/api/prompts/"+prompts[0].ID+"/respond",
 		bytes.NewReader(decisionJSON))
 	req.Header.Set("Authorization", authHeader())
@@ -1413,5 +1424,658 @@ srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
 	}
 	if appliedRule.Executable != expectedExecutable {
 		t.Fatalf("executable = %q, want %q", appliedRule.Executable, expectedExecutable)
+	}
+}
+
+func TestUpdateAndRemoveRuleReloadWatchlist(t *testing.T) {
+	var reloadCalls int
+	srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
+		reloadCalls++
+		return nil
+	}, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	entry, err := srv.store.AddEntry("files", watchlist.WatchlistEntry{Path: "/tmp/secret"})
+	if err != nil {
+		t.Fatalf("AddEntry() error: %v", err)
+	}
+	rule, err := srv.store.AddRule("files", entry.ID, watchlist.Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "deny",
+	})
+	if err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	updateJSON, _ := json.Marshal(watchlist.Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "allow",
+		NoTaint:    true,
+	})
+	req := newTestRequest(http.MethodPut, "/api/watchlist/rules/"+rule.ID, bytes.NewReader(updateJSON))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("UpdateRule status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+	if reloadCalls != 1 {
+		t.Fatalf("reloadCalls after UpdateRule = %d, want 1", reloadCalls)
+	}
+
+	reqDel := newTestRequest(http.MethodDelete, "/api/watchlist/rules/"+rule.ID, nil)
+	reqDel.Header.Set("Authorization", authHeader())
+	wDel := httptest.NewRecorder()
+	handler.ServeHTTP(wDel, reqDel)
+	if wDel.Code != http.StatusOK {
+		t.Fatalf("RemoveRule status = %d, want 200: %s", wDel.Code, wDel.Body.String())
+	}
+	if reloadCalls != 2 {
+		t.Fatalf("reloadCalls after RemoveRule = %d, want 2", reloadCalls)
+	}
+}
+
+func TestUpdateSettingsAllowsExplicitEmptyWatchlist(t *testing.T) {
+	var applied watchlist.Watchlist
+	var calls int
+	srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
+		applied = wl
+		calls++
+		return nil
+	}, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	if len(srv.store.Get().Files) == 0 {
+		t.Fatal("expected non-empty initial watchlist")
+	}
+
+	req := newTestRequest(http.MethodPut, "/api/settings", bytes.NewReader([]byte(`{"watchlist":{}}`)))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if calls != 1 {
+		t.Fatalf("watchlist callback calls = %d, want 1", calls)
+	}
+	if len(applied.Files) != 0 || len(applied.Network) != 0 || len(applied.Executables) != 0 {
+		t.Fatalf("expected empty applied watchlist, got %#v", applied)
+	}
+	stored := srv.store.Get()
+	if len(stored.Files) != 0 || len(stored.Network) != 0 || len(stored.Executables) != 0 {
+		t.Fatalf("expected empty stored watchlist, got %#v", stored)
+	}
+}
+
+func TestTaintManagementEndpoints(t *testing.T) {
+	srv := setupTestServer(t)
+	var untaintedPID uint32
+	var removedPath string
+	var cleared bool
+
+	srv.SetTaintActions(
+		func(pid uint32) (bool, error) {
+			untaintedPID = pid
+			return pid == 4242, nil
+		},
+		func(path string) (bool, error) {
+			removedPath = path
+			return path == "/tmp/derived.secret", nil
+		},
+		func() error {
+			cleared = true
+			return nil
+		},
+	)
+	handler := srv.Handler()
+
+	// Invalid PID -> 400
+	for _, invalid := range []string{"0", "abc", "12/34"} {
+		req := newTestRequest(http.MethodDelete, "/api/taint/processes/"+invalid, nil)
+		req.Header.Set("Authorization", authHeader())
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("DELETE /api/taint/processes/%s status = %d, want 400", invalid, w.Code)
+		}
+	}
+
+	// Missing PID -> 404
+	req := newTestRequest(http.MethodDelete, "/api/taint/processes/9999", nil)
+	req.Header.Set("Authorization", authHeader())
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("DELETE missing pid status = %d, want 404", w.Code)
+	}
+
+	// Valid PID -> 200
+	req = newTestRequest(http.MethodDelete, "/api/taint/processes/4242", nil)
+	req.Header.Set("Authorization", authHeader())
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || untaintedPID != 4242 {
+		t.Fatalf("DELETE valid pid = (%d, pid=%d), want (200, 4242)", w.Code, untaintedPID)
+	}
+
+	// Missing file path query -> 400
+	req = newTestRequest(http.MethodDelete, "/api/taint/files", nil)
+	req.Header.Set("Authorization", authHeader())
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE empty file path status = %d, want 400", w.Code)
+	}
+
+	// Missing derived file -> 404
+	req = newTestRequest(http.MethodDelete, "/api/taint/files?path=/tmp/nope", nil)
+	req.Header.Set("Authorization", authHeader())
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("DELETE missing derived file status = %d, want 404", w.Code)
+	}
+
+	// Existing derived file -> 200
+	req = newTestRequest(http.MethodDelete, "/api/taint/files?path=/tmp/derived.secret", nil)
+	req.Header.Set("Authorization", authHeader())
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || removedPath != "/tmp/derived.secret" {
+		t.Fatalf("DELETE valid derived file = (%d, %q), want (200, /tmp/derived.secret)", w.Code, removedPath)
+	}
+
+	// Clear taint -> 200
+	req = newTestRequest(http.MethodPost, "/api/taint/clear", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", authHeader())
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !cleared {
+		t.Fatalf("POST /api/taint/clear = (%d, cleared=%v), want (200, true)", w.Code, cleared)
+	}
+}
+
+func TestTrustEventCreatesNoTaintRuleUntaintsAndReviews(t *testing.T) {
+	var appliedRule *watchlist.Rule
+	var reloaded bool
+	var updatedEvent events.Event
+	var untaintedPID uint32
+
+	srv, _ := setupTestServerWithHooks(
+		t,
+		func(r watchlist.Rule, e events.Event) { appliedRule = &r },
+		func(wl watchlist.Watchlist) error { reloaded = true; return nil },
+		nil,
+		func(e events.Event) { updatedEvent = e },
+		nil,
+		nil,
+	)
+	srv.SetTaintActions(func(pid uint32) (bool, error) {
+		untaintedPID = pid
+		return true, nil
+	}, nil, nil)
+	handler := srv.Handler()
+
+	// Missing event -> 404
+	reqMissing := newTestRequest(http.MethodPost, "/api/events/does-not-exist/trust", nil)
+	reqMissing.Header.Set("Authorization", authHeader())
+	wMissing := httptest.NewRecorder()
+	handler.ServeHTTP(wMissing, reqMissing)
+	if wMissing.Code != http.StatusNotFound {
+		t.Fatalf("missing event status = %d, want 404", wMissing.Code)
+	}
+
+	// Network event -> 400
+	netEvt, ok := srv.processor.RecordEvent(events.Event{
+		Type:            events.NetworkConnect,
+		PID:             111,
+		Executable:      "/usr/bin/curl",
+		DestinationIP:   "1.2.3.4",
+		DestinationPort: 443,
+		Decision:        "denied",
+	})
+	if !ok {
+		t.Fatal("expected network event")
+	}
+	reqNet := newTestRequest(http.MethodPost, "/api/events/"+netEvt.ID+"/trust", nil)
+	reqNet.Header.Set("Authorization", authHeader())
+	wNet := httptest.NewRecorder()
+	handler.ServeHTTP(wNet, reqNet)
+	if wNet.Code != http.StatusBadRequest {
+		t.Fatalf("network event trust status = %d, want 400", wNet.Code)
+	}
+
+	// Allowed file event -> creates allow+NoTaint rule, untaints PID, marks reviewed allow_trust
+	fileEvt, ok := srv.processor.RecordEvent(events.Event{
+		Type:       events.FileAccess,
+		PID:        777,
+		Executable: "/usr/bin/cat",
+		FilePath:   "/home/victor/.aws/credentials",
+		Decision:   "allowed",
+		Tainted:    true,
+	})
+	if !ok {
+		t.Fatal("expected file event")
+	}
+
+	reqFile := newTestRequest(http.MethodPost, "/api/events/"+fileEvt.ID+"/trust", bytes.NewReader([]byte(`{}`)))
+	reqFile.Header.Set("Authorization", authHeader())
+	wFile := httptest.NewRecorder()
+	handler.ServeHTTP(wFile, reqFile)
+	if wFile.Code != http.StatusOK {
+		t.Fatalf("file event trust status = %d, want 200: %s", wFile.Code, wFile.Body.String())
+	}
+
+	if !reloaded {
+		t.Fatal("expected watchlist reload")
+	}
+	if appliedRule == nil || appliedRule.Decision != "allow" || !appliedRule.NoTaint {
+		t.Fatalf("appliedRule = %+v, want allow with NoTaint=true", appliedRule)
+	}
+	if untaintedPID != 777 {
+		t.Fatalf("untaintedPID = %d, want 777", untaintedPID)
+	}
+	if updatedEvent.ID != fileEvt.ID || updatedEvent.ReviewAction != "allow_trust" {
+		t.Fatalf("updatedEvent = %+v, want allow_trust for %s", updatedEvent, fileEvt.ID)
+	}
+	if !srv.store.ShouldSkipTaint("/usr/bin/cat", "/home/victor/.aws/credentials") {
+		t.Fatal("expected store.ShouldSkipTaint to be true after trust")
+	}
+}
+
+func TestBlockEventCallsOnRuleApply(t *testing.T) {
+	var appliedRule *watchlist.Rule
+	var appliedEvent events.Event
+	srv, _ := setupTestServerWithHooks(t, func(r watchlist.Rule, e events.Event) {
+		rCopy := r
+		appliedRule = &rCopy
+		appliedEvent = e
+	}, nil, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	recorded, ok := srv.processor.RecordEvent(events.Event{
+		Type:       events.FileAccess,
+		PID:        4242,
+		Executable: "/usr/bin/cat",
+		FilePath:   "/tmp/secret",
+		Decision:   "allowed",
+		Comm:       "cat",
+	})
+	if !ok {
+		t.Fatal("expected event to be recorded")
+	}
+
+	req := newTestRequest(http.MethodPost, "/api/events/"+recorded.ID+"/block", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if appliedRule == nil {
+		t.Fatal("expected onRuleApply to be called by BlockEvent")
+	}
+	if appliedRule.Decision != "deny" || appliedRule.Executable != "/usr/bin/cat" {
+		t.Fatalf("appliedRule = %+v, want deny for /usr/bin/cat", appliedRule)
+	}
+	if appliedEvent.ID != recorded.ID || appliedEvent.PID != 4242 {
+		t.Fatalf("appliedEvent = %+v, want event ID %q PID 4242", appliedEvent, recorded.ID)
+	}
+}
+
+func TestUpdateRulePreservesOrderAndExpiresWhenOmitted(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	entry, err := srv.store.AddEntry("files", watchlist.WatchlistEntry{Path: "/tmp/ordered"})
+	if err != nil {
+		t.Fatalf("AddEntry() error: %v", err)
+	}
+	exp := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	created, err := srv.store.AddRule("files", entry.ID, watchlist.Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "allow",
+		Order:      7,
+		Expires:    &exp,
+	})
+	if err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+
+	// PUT without order or expires should preserve both.
+	req := newTestRequest(http.MethodPut, "/api/watchlist/rules/"+created.ID, bytes.NewReader([]byte(`{"executable":"/usr/bin/cat","decision":"deny"}`)))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("UpdateRule status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+
+	_, updated, found := findRuleWithSection(srv.store.Get(), created.ID)
+	if !found {
+		t.Fatal("expected updated rule to exist")
+	}
+	if updated.Decision != "deny" {
+		t.Fatalf("decision = %q, want deny", updated.Decision)
+	}
+	if updated.Order != 7 {
+		t.Fatalf("order = %d, want 7 (preserved)", updated.Order)
+	}
+	if updated.Expires == nil || !updated.Expires.Equal(exp) {
+		t.Fatalf("expires = %v, want %v (preserved)", updated.Expires, exp)
+	}
+
+	// Explicit order and null expires should update/clear them.
+	req2 := newTestRequest(http.MethodPut, "/api/watchlist/rules/"+created.ID, bytes.NewReader([]byte(`{"executable":"/usr/bin/cat","decision":"allow","order":3,"expires":null}`)))
+	req2.Header.Set("Authorization", authHeader())
+	req2.Header.Set("Content-Type", "application/json")
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("second UpdateRule status = %d, want 200: %s", w2.Code, w2.Body.String())
+	}
+
+	_, updated2, found := findRuleWithSection(srv.store.Get(), created.ID)
+	if !found {
+		t.Fatal("expected updated rule to exist")
+	}
+	if updated2.Order != 3 {
+		t.Fatalf("order = %d, want 3", updated2.Order)
+	}
+	if updated2.Expires != nil {
+		t.Fatalf("expires = %v, want nil", updated2.Expires)
+	}
+}
+
+func TestRequestBodySizeLimits(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	entry, err := srv.store.AddEntry("files", watchlist.WatchlistEntry{Path: "/tmp/sized"})
+	if err != nil {
+		t.Fatalf("AddEntry() error: %v", err)
+	}
+	rule, err := srv.store.AddRule("files", entry.ID, watchlist.Rule{Executable: "/usr/bin/cat", Decision: "allow"})
+	if err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+	srv.processor.HandleEvent(events.Event{
+		Executable: "/usr/bin/cat",
+		FilePath:   "/tmp/sized",
+		Decision:   "denied",
+	})
+	prompts := srv.processor.PendingPrompts()
+	if len(prompts) != 1 {
+		t.Fatalf("expected 1 prompt, got %d", len(prompts))
+	}
+
+	oversizedJSON := []byte(`{"path":"` + strings.Repeat("a", int(maxJSONBodyBytes)+1024) + `"}`)
+	jsonEndpoints := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/watchlist/files"},
+		{http.MethodPost, "/api/watchlist/files/" + entry.ID + "/rules"},
+		{http.MethodPut, "/api/watchlist/rules/" + rule.ID},
+		{http.MethodPut, "/api/watchlist/files/" + entry.ID + "/rules/reorder"},
+		{http.MethodPost, "/api/prompts/" + prompts[0].ID + "/respond"},
+	}
+	for _, tc := range jsonEndpoints {
+		t.Run(tc.method+"_"+tc.path, func(t *testing.T) {
+			req := newTestRequest(tc.method, tc.path, bytes.NewReader(oversizedJSON))
+			req.Header.Set("Authorization", authHeader())
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("%s %s status = %d, want 413", tc.method, tc.path, w.Code)
+			}
+		})
+	}
+
+	oversizedSettings := []byte(`{"watchlist_text":"` + strings.Repeat("a", int(maxSettingsBodyBytes)+1024) + `"}`)
+	req := newTestRequest(http.MethodPut, "/api/settings", bytes.NewReader(oversizedSettings))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("PUT /api/settings oversized status = %d, want 413", w.Code)
+	}
+}
+
+func TestRespondToPromptPersistsBeforeConsumingAndReturns409OnDuplicate(t *testing.T) {
+	failReload := true
+	var updatedEvents []events.Event
+
+	srv, _ := setupTestServerWithHooks(
+		t,
+		nil,
+		func(wl watchlist.Watchlist) error {
+			if failReload {
+				return errors.New("reload boom")
+			}
+			return nil
+		},
+		nil,
+		func(e events.Event) {
+			updatedEvents = append(updatedEvents, e)
+		},
+		nil,
+		nil,
+	)
+	handler := srv.Handler()
+
+	srv.processor.HandleEvent(events.Event{
+		Executable: "/usr/bin/cat",
+		FilePath:   "/tmp/retryable",
+		Comm:       "cat",
+		Decision:   "denied",
+	})
+	prompts := srv.processor.PendingPrompts()
+	if len(prompts) != 1 {
+		t.Fatalf("expected 1 prompt, got %d", len(prompts))
+	}
+	promptID := prompts[0].ID
+
+	// First attempt fails reload -> 500, prompt must remain pending & retryable.
+	req1 := newTestRequest(http.MethodPost, "/api/prompts/"+promptID+"/respond", bytes.NewReader([]byte(`{"decision":"allow"}`)))
+	req1.Header.Set("Authorization", authHeader())
+	w1 := httptest.NewRecorder()
+	handler.ServeHTTP(w1, req1)
+	if w1.Code != http.StatusInternalServerError {
+		t.Fatalf("failed reload status = %d, want 500", w1.Code)
+	}
+	if len(srv.processor.PendingPrompts()) != 1 {
+		t.Fatalf("expected prompt to remain pending after failed reload")
+	}
+
+	// Retry once reload succeeds -> 200, onEventUpdated called.
+	failReload = false
+	req2 := newTestRequest(http.MethodPost, "/api/prompts/"+promptID+"/respond", bytes.NewReader([]byte(`{"decision":"allow"}`)))
+	req2.Header.Set("Authorization", authHeader())
+	w2 := httptest.NewRecorder()
+	handler.ServeHTTP(w2, req2)
+	if w2.Code != http.StatusOK {
+		t.Fatalf("retry status = %d, want 200: %s", w2.Code, w2.Body.String())
+	}
+	if len(updatedEvents) != 1 || updatedEvents[0].ID != promptID {
+		t.Fatalf("expected onEventUpdated for %q, got %+v", promptID, updatedEvents)
+	}
+
+	// Duplicate respond -> 409 Conflict.
+	req3 := newTestRequest(http.MethodPost, "/api/prompts/"+promptID+"/respond", bytes.NewReader([]byte(`{"decision":"deny"}`)))
+	req3.Header.Set("Authorization", authHeader())
+	w3 := httptest.NewRecorder()
+	handler.ServeHTTP(w3, req3)
+	if w3.Code != http.StatusConflict {
+		t.Fatalf("duplicate respond status = %d, want 409: %s", w3.Code, w3.Body.String())
+	}
+}
+
+func TestWatchlistInputValidation(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	// Empty path/destination rejected.
+	for _, tc := range []struct {
+		section string
+		body    string
+	}{
+		{"files", `{"path":"   "}`},
+		{"executables", `{"path":""}`},
+		{"network", `{"destination":"  "}`},
+		{"files", `{"id":"bad/id","path":"/tmp/x"}`},
+		{"files", `{"id":"bad\"id","path":"/tmp/x"}`},
+		{"files", `{"id":"bad'id","path":"/tmp/x"}`},
+		{"files", `{"id":"bad\\id","path":"/tmp/x"}`},
+		{"files", `{"id":"bad id","path":"/tmp/x"}`},
+	} {
+		req := newTestRequest(http.MethodPost, "/api/watchlist/"+tc.section, bytes.NewReader([]byte(tc.body)))
+		req.Header.Set("Authorization", authHeader())
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("POST /api/watchlist/%s body=%s status=%d, want 400", tc.section, tc.body, w.Code)
+		}
+	}
+
+	fileEntry, err := srv.store.AddEntry("files", watchlist.WatchlistEntry{Path: "/tmp/val-file"})
+	if err != nil {
+		t.Fatalf("AddEntry(files) error: %v", err)
+	}
+	netEntry, err := srv.store.AddEntry("network", watchlist.WatchlistEntry{Destination: "example.org:443"})
+	if err != nil {
+		t.Fatalf("AddEntry(network) error: %v", err)
+	}
+	exeEntry, err := srv.store.AddEntry("executables", watchlist.WatchlistEntry{Path: "/usr/bin/curl"})
+	if err != nil {
+		t.Fatalf("AddEntry(executables) error: %v", err)
+	}
+
+	// Invalid rule payloads rejected on AddRule.
+	badRules := []struct {
+		path string
+		body string
+	}{
+		{"/api/watchlist/files/" + fileEntry.ID + "/rules", `{"executable":"/usr/bin/cat","decision":"maybe"}`},
+		{"/api/watchlist/files/" + fileEntry.ID + "/rules", `{"executable":"/usr/bin/cat","decision":""}`},
+		{"/api/watchlist/files/" + fileEntry.ID + "/rules", `{"executable":"/usr/bin/cat","decision":"deny","no_taint":true}`},
+		{"/api/watchlist/files/" + fileEntry.ID + "/rules", `{"executable":"/usr/bin/cat","decision":"allow","type":"network"}`},
+		{"/api/watchlist/files/" + fileEntry.ID + "/rules", `{"id":"bad id","executable":"/usr/bin/cat","decision":"allow"}`},
+		{"/api/watchlist/network/" + netEntry.ID + "/rules", `{"executable":"/usr/bin/curl","decision":"allow","no_taint":true}`},
+		{"/api/watchlist/network/" + netEntry.ID + "/rules", `{"executable":"/usr/bin/curl","decision":"allow","type":"file"}`},
+		{"/api/watchlist/executables/" + exeEntry.ID + "/rules", `{"resource":"/tmp/a","decision":"allow","type":"dns"}`},
+		{"/api/watchlist/executables/" + exeEntry.ID + "/rules", `{"resource":"/tmp/a","decision":"allow"}`},
+		{"/api/watchlist/executables/" + exeEntry.ID + "/rules", `{"resource":"example.org:443","decision":"allow","type":"network","no_taint":true}`},
+	}
+	for _, tc := range badRules {
+		req := newTestRequest(http.MethodPost, tc.path, bytes.NewReader([]byte(tc.body)))
+		req.Header.Set("Authorization", authHeader())
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s body=%s status=%d, want 400", tc.path, tc.body, w.Code)
+		}
+	}
+
+	// Valid rule on files can be updated, but invalid update (e.g., no_taint on deny) is rejected with 400.
+	validRule, err := srv.store.AddRule("files", fileEntry.ID, watchlist.Rule{Executable: "/usr/bin/cat", Decision: "allow"})
+	if err != nil {
+		t.Fatalf("AddRule() error: %v", err)
+	}
+	reqBadUpdate := newTestRequest(http.MethodPut, "/api/watchlist/rules/"+validRule.ID, bytes.NewReader([]byte(`{"executable":"/usr/bin/cat","decision":"deny","no_taint":true}`)))
+	reqBadUpdate.Header.Set("Authorization", authHeader())
+	wBadUpdate := httptest.NewRecorder()
+	handler.ServeHTTP(wBadUpdate, reqBadUpdate)
+	if wBadUpdate.Code != http.StatusBadRequest {
+		t.Fatalf("PUT invalid no_taint status = %d, want 400", wBadUpdate.Code)
+	}
+}
+
+func TestUpdateSettingsEmptyWatchlistTextClearsWatchlist(t *testing.T) {
+	srv := setupTestServer(t)
+	handler := srv.Handler()
+
+	if len(srv.store.Get().Files) == 0 {
+		t.Fatal("expected non-empty initial watchlist")
+	}
+
+	req := newTestRequest(http.MethodPut, "/api/settings", bytes.NewReader([]byte(`{"watchlist_text":""}`)))
+	req.Header.Set("Authorization", authHeader())
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT /api/settings empty watchlist_text status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+
+	got := srv.store.Get()
+	if len(got.Files) != 0 || len(got.Network) != 0 || len(got.Executables) != 0 {
+		t.Fatalf("expected empty watchlist after empty watchlist_text, got %#v", got)
+	}
+}
+
+func TestUpdateSettingsSerializesConcurrentUpdatesAndRollback(t *testing.T) {
+	var mu sync.Mutex
+	inFlight := 0
+	maxInFlight := 0
+
+	srv, _ := setupTestServerWithHooks(t, nil, func(wl watchlist.Watchlist) error {
+		mu.Lock()
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		mu.Unlock()
+		time.Sleep(15 * time.Millisecond)
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		if len(wl.Files) == 1 && wl.Files[0].Path == "/fail/me" {
+			return errors.New("simulated reload failure")
+		}
+		return nil
+	}, nil, nil, nil, nil)
+	handler := srv.Handler()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		req := newTestRequest(http.MethodPut, "/api/settings", bytes.NewReader([]byte(`{"watchlist_text":"files:\n  - path: /fail/me\n"}`)))
+		req.Header.Set("Authorization", authHeader())
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusInternalServerError {
+			t.Errorf("failing update status = %d, want 500", w.Code)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		req := newTestRequest(http.MethodPut, "/api/settings", bytes.NewReader([]byte(`{"watchlist_text":"files:\n  - path: /keep/me\n"}`)))
+		req.Header.Set("Authorization", authHeader())
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Errorf("succeeding update status = %d, want 200", w.Code)
+		}
+	}()
+	wg.Wait()
+
+	if maxInFlight > 1 {
+		t.Fatalf("max concurrent UpdateSettings callbacks = %d, want 1", maxInFlight)
+	}
+	got := srv.store.Get()
+	if len(got.Files) != 1 || got.Files[0].Path != "/keep/me" {
+		t.Fatalf("final watchlist = %#v, want single /keep/me entry", got)
 	}
 }

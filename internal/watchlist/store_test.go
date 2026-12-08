@@ -328,11 +328,112 @@ func TestGet_ReturnsCopy(t *testing.T) {
 
 func TestDefaultWatchlist(t *testing.T) {
 	wl := DefaultWatchlist()
-	if len(wl.Files) != 15 {
-		t.Errorf("expected 15 default file entries, got %d", len(wl.Files))
+	if len(wl.Files) < 180 {
+		t.Errorf("expected comprehensive default file entries, got %d", len(wl.Files))
 	}
-	if len(wl.Network) != 3 {
-		t.Errorf("expected 3 default network entries, got %d", len(wl.Network))
+	if len(wl.Network) < 25 {
+		t.Errorf("expected expanded default network entries, got %d", len(wl.Network))
+	}
+
+	fileSet := make(map[string]struct{}, len(wl.Files))
+	for _, f := range wl.Files {
+		if f.Path == "" {
+			t.Errorf("empty default file entry")
+		}
+		if _, dup := fileSet[f.Path]; dup {
+			t.Errorf("duplicate default file entry: %s", f.Path)
+		}
+		fileSet[f.Path] = struct{}{}
+	}
+	for _, required := range []string{
+		"~/.ssh/**",
+		"~/.gnupg/private-keys-v1.d/**",
+		"~/.aws/sso/cache/**",
+		"~/.config/gcloud/credentials.db",
+		"~/.kube/**",
+		"~/.npmrc",
+		"~/.cargo/credentials.toml",
+		"~/.claude/.credentials.json",
+		"~/.cache/huggingface/token",
+		"~/.bitcoin/wallets/**",
+		"~/.foundry/keystores/**",
+		"~/.config/google-chrome/*/Local Extension Settings/**",
+		"~/.config/google-chrome/*/Network/Cookies",
+		"~/.config/google-chrome/Local State",
+		"~/.mozilla/firefox/*/cookies.sqlite",
+		"~/.mozilla/firefox/*/key4.db",
+		"~/.local/share/TelegramDesktop/tdata/**",
+		"~/.local/share/fish/fish_history",
+		"~/**/.env",
+		"~/**/.env.*",
+		"~/**/*.tfvars",
+		"~/**/terraform.tfstate",
+		"~/**/*.kdbx",
+	} {
+		if _, ok := fileSet[required]; !ok {
+			t.Errorf("missing required default file entry %q", required)
+		}
+	}
+
+	netSet := make(map[string]struct{}, len(wl.Network))
+	for _, n := range wl.Network {
+		if n.Destination == "" {
+			t.Errorf("empty default network entry")
+		}
+		if _, dup := netSet[n.Destination]; dup {
+			t.Errorf("duplicate default network entry: %s", n.Destination)
+		}
+		netSet[n.Destination] = struct{}{}
+	}
+	for _, required := range []string{
+		"github.com:443",
+		"gist.github.com:443",
+		"raw.githubusercontent.com:443",
+		"api.anthropic.com:443",
+		"pastebin.com:443",
+		"discord.com:443",
+		"api.telegram.org:443",
+		"hooks.slack.com:443",
+		"webhook.site:443",
+		"transfer.sh:443",
+		"0x0.st:443",
+	} {
+		if _, ok := netSet[required]; !ok {
+			t.Errorf("missing required default network entry %q", required)
+		}
+	}
+
+	if len(wl.Executables) < 20 {
+		t.Errorf("expected default executable taint exemptions, got %d", len(wl.Executables))
+	}
+	exeSet := make(map[string]struct{}, len(wl.Executables))
+	for _, e := range wl.Executables {
+		if e.Path == "" {
+			t.Errorf("empty default executable entry")
+		}
+		if _, dup := exeSet[e.Path]; dup {
+			t.Errorf("duplicate default executable entry: %s", e.Path)
+		}
+		exeSet[e.Path] = struct{}{}
+		if len(e.Rules) == 0 {
+			t.Errorf("default executable %q has no rules", e.Path)
+		}
+		for _, r := range e.Rules {
+			if r.Type != "file" || r.Decision != "allow" || !r.NoTaint {
+				t.Errorf("default executable %q rule %+v expected file allow no_taint", e.Path, r)
+			}
+		}
+	}
+	for _, required := range []string{
+		"/bin/bash",
+		"/usr/bin/gnome-keyring-daemon",
+		"/opt/google/chrome/chrome",
+		"/usr/lib/firefox/firefox",
+		"/usr/bin/telegram-desktop",
+	} {
+		if _, ok := exeSet[required]; !ok {
+			t.Errorf("missing required default executable entry %q", required)
+		}
 	}
 }
 
@@ -806,7 +907,8 @@ func TestLookupRule_NetworkResourceAndExecutableCentric(t *testing.T) {
 	}
 
 	// For /usr/bin/curl, all three rules match (r3, r4, r5).
-	// r5 has explicit order=99, r3 and r4 have order=0 (unset, sorts last).
+	// r5 has explicit order=99, r3 and r4 have order=0 (unset, evaluated first),
+	// so r5 is last and wins.
 	rule, found = s.LookupRule("/usr/bin/curl", "network", "evil.com:443")
 	if !found {
 		t.Fatal("expected to find a matching rule for curl")
@@ -878,5 +980,472 @@ func TestLookupRule_OrderSorting(t *testing.T) {
 	}
 	if rule.Decision != "allow" {
 		t.Errorf("expected allow, got %s", rule.Decision)
+	}
+}
+
+func TestLookupRule_LaterRuleOverridesEarlier(t *testing.T) {
+	s := newTestStore(t)
+
+	// Entry f1 starts with r1: /usr/bin/cat -> allow.
+	// Add a wildcard deny rule first? Wait: append wildcard deny after r1,
+	// so wildcard deny is later and should override r1.
+	rWildDeny, err := s.AddRule("files", "f1", Rule{Executable: "*", Decision: "deny"})
+	if err != nil {
+		t.Fatalf("AddRule(wildcard deny): %v", err)
+	}
+
+	rule, found := s.LookupRule("/usr/bin/cat", "file", "/tmp/existing")
+	if !found {
+		t.Fatal("expected rule match")
+	}
+	if rule.ID != rWildDeny.ID || rule.Decision != "deny" {
+		t.Fatalf("expected later rule %s (deny) to override earlier rule, got %+v", rWildDeny.ID, rule)
+	}
+
+	// Reorder so rWildDeny is first (Order: 1) and r1 is second (Order: 2).
+	if err := s.ReorderRules("files", "f1", []string{rWildDeny.ID, "r1"}); err != nil {
+		t.Fatalf("ReorderRules(): %v", err)
+	}
+
+	rule, found = s.LookupRule("/usr/bin/cat", "file", "/tmp/existing")
+	if !found {
+		t.Fatal("expected rule match after reorder")
+	}
+	if rule.ID != "r1" || rule.Decision != "allow" {
+		t.Fatalf("expected reordered later rule r1 (allow) to win, got %+v", rule)
+	}
+
+	// Appending a new matching rule with Order==0 should get Order = maxOrder + 1
+	// so it naturally overrides earlier ordered rules.
+	rGlobDeny, err := s.AddRule("files", "f1", Rule{Executable: "/usr/bin/*", Decision: "deny"})
+	if err != nil {
+		t.Fatalf("AddRule(glob deny): %v", err)
+	}
+	if rGlobDeny.Order != 3 {
+		t.Fatalf("expected appended rule Order=3 (maxOrder+1), got %d", rGlobDeny.Order)
+	}
+
+	rule, found = s.LookupRule("/usr/bin/cat", "file", "/tmp/existing")
+	if !found {
+		t.Fatal("expected rule match after append")
+	}
+	if rule.ID != rGlobDeny.ID || rule.Decision != "deny" {
+		t.Fatalf("expected newly appended rule %s (deny) to override earlier ordered rules, got %+v", rGlobDeny.ID, rule)
+	}
+}
+
+func TestNoTaintAndShouldSkipTaint(t *testing.T) {
+	s := newTestStore(t)
+
+	// Add allow rule with NoTaint on a new executable pattern.
+	r, err := s.AddRule("files", "f1", Rule{
+		Executable: "/bin/bash",
+		Decision:   "allow",
+		NoTaint:    true,
+	})
+	if err != nil {
+		t.Fatalf("AddRule(): %v", err)
+	}
+	if !r.NoTaint {
+		t.Fatal("expected NoTaint=true on added rule")
+	}
+	if !s.ShouldSkipTaint("/bin/bash", "/tmp/existing") {
+		t.Fatal("expected ShouldSkipTaint=true for allow+NoTaint rule")
+	}
+	if s.ShouldSkipTaint("/usr/bin/cat", "/tmp/existing") {
+		t.Fatal("expected ShouldSkipTaint=false when NoTaint is false")
+	}
+
+	// Merging overlapping rule updates NoTaint.
+	merged, err := s.AddRule("files", "f1", Rule{
+		Executable: "/bin/bash",
+		Decision:   "allow",
+		NoTaint:    false,
+	})
+	if err != nil {
+		t.Fatalf("AddRule(merge): %v", err)
+	}
+	if merged.NoTaint {
+		t.Fatal("expected merged rule to update NoTaint=false")
+	}
+	if s.ShouldSkipTaint("/bin/bash", "/tmp/existing") {
+		t.Fatal("expected ShouldSkipTaint=false after merge cleared NoTaint")
+	}
+
+	// Deny rule with NoTaint should NOT skip taint.
+	if err := s.UpdateRule(r.ID, Rule{
+		Executable: "/bin/bash",
+		Decision:   "deny",
+		NoTaint:    true,
+	}); err != nil {
+		t.Fatalf("UpdateRule(): %v", err)
+	}
+	if s.ShouldSkipTaint("/bin/bash", "/tmp/existing") {
+		t.Fatal("expected ShouldSkipTaint=false for deny rule")
+	}
+}
+
+func TestHasChangedOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "watchlist.yaml")
+
+	s, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore(): %v", err)
+	}
+
+	changed, err := s.HasChangedOnDisk()
+	if err != nil {
+		t.Fatalf("HasChangedOnDisk(): %v", err)
+	}
+	if changed {
+		t.Fatal("expected HasChangedOnDisk=false immediately after NewStore")
+	}
+
+	if _, err := s.AddEntry("files", WatchlistEntry{Path: "/tmp/extra"}); err != nil {
+		t.Fatalf("AddEntry(): %v", err)
+	}
+	changed, err = s.HasChangedOnDisk()
+	if err != nil {
+		t.Fatalf("HasChangedOnDisk() after AddEntry: %v", err)
+	}
+	if changed {
+		t.Fatal("expected HasChangedOnDisk=false after Store's own write")
+	}
+
+	// External edit on disk should be detected.
+	if err := os.WriteFile(path, []byte("files:\n  - path: /tmp/external\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(): %v", err)
+	}
+	changed, err = s.HasChangedOnDisk()
+	if err != nil {
+		t.Fatalf("HasChangedOnDisk() after external write: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected HasChangedOnDisk=true after external write")
+	}
+
+	if err := s.Reload(); err != nil {
+		t.Fatalf("Reload(): %v", err)
+	}
+	changed, err = s.HasChangedOnDisk()
+	if err != nil {
+		t.Fatalf("HasChangedOnDisk() after Reload: %v", err)
+	}
+	if changed {
+		t.Fatal("expected HasChangedOnDisk=false after Reload")
+	}
+}
+
+func TestAddRuleOverlapUpdatesEnabledAndOrder(t *testing.T) {
+	s := newTestStore(t)
+
+	disabled := false
+	if err := s.UpdateRule("r1", Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "allow",
+		Order:      1,
+		Enabled:    &disabled,
+	}); err != nil {
+		t.Fatalf("UpdateRule(r1): %v", err)
+	}
+	if _, err := s.AddRule("files", "f1", Rule{
+		Executable: "*",
+		Decision:   "allow",
+		Order:      5,
+	}); err != nil {
+		t.Fatalf("AddRule(*): %v", err)
+	}
+
+	// Re-adding overlapping rule for /usr/bin/cat with default Enabled (nil) and Order 0
+	// must re-enable it and bump its Order to maxOrder+1 (6) so it wins over Order 5.
+	merged, err := s.AddRule("files", "f1", Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "deny",
+	})
+	if err != nil {
+		t.Fatalf("AddRule(overlap): %v", err)
+	}
+	if !merged.IsEnabled() {
+		t.Fatal("expected overlapping AddRule to re-enable disabled rule")
+	}
+	if merged.Order != 6 {
+		t.Fatalf("expected overlapping AddRule Order=6 (maxOrder+1), got %d", merged.Order)
+	}
+
+	winning, found := s.LookupRule("/usr/bin/cat", "file", "/tmp/existing")
+	if !found || winning.Decision != "deny" || winning.ID != "r1" {
+		t.Fatalf("expected re-enabled bumped rule r1 (deny) to win, got (%+v, %v)", winning, found)
+	}
+}
+
+func TestUpdateRulePreservesOrderWhenZero(t *testing.T) {
+	s := newTestStore(t)
+
+	if err := s.UpdateRule("r1", Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "allow",
+		Order:      4,
+	}); err != nil {
+		t.Fatalf("UpdateRule(set order): %v", err)
+	}
+
+	if err := s.UpdateRule("r1", Rule{
+		Executable: "/usr/bin/cat",
+		Decision:   "deny",
+	}); err != nil {
+		t.Fatalf("UpdateRule(omit order): %v", err)
+	}
+
+	wl := s.Get()
+	if wl.Files[0].Rules[0].Order != 4 {
+		t.Fatalf("expected Order=4 to be preserved, got %d", wl.Files[0].Rules[0].Order)
+	}
+}
+
+func TestReorderRulesResetsOmittedRulesOrderToZero(t *testing.T) {
+	s := newTestStore(t)
+	r2, err := s.AddRule("files", "f1", Rule{Executable: "/usr/bin/vim", Decision: "deny"})
+	if err != nil {
+		t.Fatalf("AddRule(r2): %v", err)
+	}
+	r3, err := s.AddRule("files", "f1", Rule{Executable: "/usr/bin/sed", Decision: "allow"})
+	if err != nil {
+		t.Fatalf("AddRule(r3): %v", err)
+	}
+	if err := s.ReorderRules("files", "f1", []string{"r1", r2.ID, r3.ID}); err != nil {
+		t.Fatalf("ReorderRules(all): %v", err)
+	}
+
+	// Omit r2 from ReorderRules -> r2.Order must reset to 0.
+	if err := s.ReorderRules("files", "f1", []string{r3.ID, "r1"}); err != nil {
+		t.Fatalf("ReorderRules(partial): %v", err)
+	}
+
+	orders := map[string]int{}
+	for _, r := range s.Get().Files[0].Rules {
+		orders[r.ID] = r.Order
+	}
+	if orders[r3.ID] != 1 || orders["r1"] != 2 || orders[r2.ID] != 0 {
+		t.Fatalf("unexpected orders after partial reorder: %+v", orders)
+	}
+}
+
+func TestLookupRuleBroadEntryOrderDoesNotOverrideSpecificEntry(t *testing.T) {
+	for _, broadFirst := range []bool{true, false} {
+		name := "broad_first"
+		if !broadFirst {
+			name = "specific_first"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			s, err := NewStore(filepath.Join(dir, "watchlist.yaml"))
+			if err != nil {
+				t.Fatalf("NewStore: %v", err)
+			}
+
+			broad := WatchlistEntry{
+				ID:   "broad",
+				Path: "/home/alice/**",
+				Rules: []Rule{
+					{ID: "r-broad", Executable: "*", Decision: "allow", Order: 10},
+				},
+			}
+			specific := WatchlistEntry{
+				ID:   "specific",
+				Path: "/home/alice/.ssh/id_rsa",
+				Rules: []Rule{
+					{ID: "r-specific", Executable: "/usr/bin/curl", Decision: "deny", Order: 0},
+				},
+			}
+			files := []WatchlistEntry{broad, specific}
+			if !broadFirst {
+				files = []WatchlistEntry{specific, broad}
+			}
+			if err := s.Save(Watchlist{Files: files}); err != nil {
+				t.Fatalf("Save: %v", err)
+			}
+
+			rule, found := s.LookupRule("/usr/bin/curl", "file", "/home/alice/.ssh/id_rsa")
+			if !found {
+				t.Fatal("expected matching rule")
+			}
+			if rule.ID != "r-specific" || rule.Decision != "deny" {
+				t.Fatalf("expected specific entry rule to win over broad ordered entry, got %+v", rule)
+			}
+		})
+	}
+}
+
+func TestStoreRollsBackInMemoryStateOnWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "watchlist.yaml")
+	s, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := s.Save(Watchlist{
+		Files: []WatchlistEntry{
+			{
+				ID:   "f1",
+				Path: "/tmp/keep",
+				Rules: []Rule{
+					{ID: "r1", Executable: "/usr/bin/cat", Decision: "allow"},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Save(initial): %v", err)
+	}
+
+	// Replace the target file with a directory so atomic rename fails.
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+
+	if err := s.Save(Watchlist{}); err == nil {
+		t.Fatal("expected Save error")
+	}
+	if err := s.SaveText("files:\n  - path: /tmp/other\n"); err == nil {
+		t.Fatal("expected SaveText error")
+	}
+	if _, err := s.AddEntry("files", WatchlistEntry{Path: "/tmp/new"}); err == nil {
+		t.Fatal("expected AddEntry error")
+	}
+	if err := s.RemoveEntry("files", "f1"); err == nil {
+		t.Fatal("expected RemoveEntry error")
+	}
+	if _, err := s.AddRule("files", "f1", Rule{Executable: "/usr/bin/vim", Decision: "deny"}); err == nil {
+		t.Fatal("expected AddRule error")
+	}
+	if err := s.UpdateRule("r1", Rule{Executable: "/usr/bin/cat", Decision: "deny"}); err == nil {
+		t.Fatal("expected UpdateRule error")
+	}
+	if err := s.ReorderRules("files", "f1", []string{"r1"}); err == nil {
+		t.Fatal("expected ReorderRules error")
+	}
+	if err := s.RemoveRule("r1"); err == nil {
+		t.Fatal("expected RemoveRule error")
+	}
+	if _, _, err := s.FindOrCreateEntry("files", "/tmp/created", ""); err == nil {
+		t.Fatal("expected FindOrCreateEntry error")
+	}
+
+	got := s.Get()
+	if len(got.Files) != 1 || got.Files[0].ID != "f1" || len(got.Files[0].Rules) != 1 || got.Files[0].Rules[0].Decision != "allow" {
+		t.Fatalf("expected in-memory state rolled back after write failures, got %+v", got)
+	}
+}
+
+func TestAddEntryAssignsRuleIDsAndDeepCopiesPointers(t *testing.T) {
+	s := newTestStore(t)
+
+	enabled := true
+	expires := time.Now().Add(time.Hour).UTC()
+	added, err := s.AddEntry("files", WatchlistEntry{
+		Path: "/tmp/with-rules",
+		Rules: []Rule{
+			{
+				Executable: "/usr/bin/cat",
+				Decision:   "allow",
+				Enabled:    &enabled,
+				Expires:    &expires,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddEntry: %v", err)
+	}
+	if added.Rules[0].ID == "" {
+		t.Fatal("expected AddEntry to assign missing ID on embedded rule")
+	}
+
+	// Mutate caller's pointers and returned copy pointers.
+	enabled = false
+	expires = time.Now().Add(-time.Hour)
+	*added.Rules[0].Enabled = false
+	*added.Rules[0].Expires = expires
+
+	stored := s.Get()
+	var found *Rule
+	for i := range stored.Files {
+		if stored.Files[i].ID == added.ID {
+			found = &stored.Files[i].Rules[0]
+		}
+	}
+	if found == nil || !found.IsEnabled() || found.IsExpired() {
+		t.Fatalf("expected stored rule pointers to be isolated from caller mutations, got %+v", found)
+	}
+}
+
+func TestSaveTextStrictDecodingAndValidation(t *testing.T) {
+	s := newTestStore(t)
+
+	if err := s.SaveText("unknown_section:\n  - path: /tmp/x\n"); err == nil {
+		t.Fatal("expected SaveText to reject unknown YAML fields")
+	}
+	if err := s.SaveText("files:\n  - path: /tmp/x\n    rules:\n      - executable: /usr/bin/cat\n        decision: maybe\n"); err == nil {
+		t.Fatal("expected SaveText to reject invalid rule decision")
+	}
+	if err := s.SaveText("executables:\n  - path: /usr/bin/cat\n    rules:\n      - resource: /tmp/x\n        type: invalid\n        decision: allow\n"); err == nil {
+		t.Fatal("expected SaveText to reject invalid rule type")
+	}
+	// Empty string should cleanly clear the watchlist.
+	if err := s.SaveText(""); err != nil {
+		t.Fatalf("expected empty SaveText to succeed, got: %v", err)
+	}
+	got := s.Get()
+	if len(got.Files) != 0 || len(got.Network) != 0 || len(got.Executables) != 0 {
+		t.Fatalf("expected empty watchlist after empty SaveText, got %+v", got)
+	}
+}
+
+func TestGlobMatchPathEdgeCasesAndSymlinkCanonicalization(t *testing.T) {
+	if globMatchPath("", "") {
+		t.Fatal("expected globMatchPath(\"\", \"\") to return false")
+	}
+	if globMatchPath("", "/tmp/a") {
+		t.Fatal("expected empty pattern to return false")
+	}
+
+	t.Setenv("HOME", "/")
+	if got := expandTildePath("~/etc/shadow"); got != "/etc/shadow" {
+		t.Fatalf("expandTildePath with HOME=/ returned %q, want /etc/shadow", got)
+	}
+	if got := expandTildePath("~otheruser/.ssh/id_rsa"); got != "~otheruser/.ssh/id_rsa" {
+		t.Fatalf("expandTildePath corrupted ~otheruser path: %q", got)
+	}
+
+	if !globMatchPath("/usr/bin//curl", "/usr/bin/./curl") {
+		t.Fatal("expected cleaned paths to match")
+	}
+
+	// Symlink canonicalization (like /bin/curl -> /usr/bin/curl).
+	dir := t.TempDir()
+	realBin := filepath.Join(dir, "usr", "bin")
+	if err := os.MkdirAll(realBin, 0755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	realTool := filepath.Join(realBin, "mytool")
+	if err := os.WriteFile(realTool, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	linkBin := filepath.Join(dir, "bin")
+	if err := os.Symlink(realBin, linkBin); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	linkTool := filepath.Join(linkBin, "mytool")
+
+	if !MatchesExecutable(linkTool, realTool) {
+		t.Fatalf("expected symlinked pattern %q to match real exe %q", linkTool, realTool)
+	}
+	if !MatchesExecutable(realTool, linkTool) {
+		t.Fatalf("expected real pattern %q to match symlinked exe %q", realTool, linkTool)
+	}
+	if !MatchesExecutable(filepath.Join(linkBin, "*"), realTool) {
+		t.Fatalf("expected symlinked glob %q to match real exe %q", filepath.Join(linkBin, "*"), realTool)
 	}
 }

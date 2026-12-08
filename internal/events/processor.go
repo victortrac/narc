@@ -10,17 +10,25 @@ import (
 	"time"
 )
 
+const (
+	sweepInterval     = 30 * time.Second
+	sweepMapThreshold = 1024
+)
+
 // Processor receives raw events and manages the pending prompt queue.
 type Processor struct {
-	eventCh     chan Event
-	promptCh    chan Prompt
-	mu          sync.RWMutex
-	prompts     map[string]*Prompt
-	dedup       map[string]time.Time
-	dedupTTL    time.Duration
-	eventLog    []Event
-	maxEvents   int
-	subscribers []chan struct{}
+	eventCh              chan Event
+	promptCh             chan Prompt
+	mu                   sync.RWMutex
+	prompts              map[string]*Prompt
+	dedup                map[string]time.Time
+	dedupTTL             time.Duration
+	lastSweep            time.Time
+	dedupSweepThreshold  int
+	promptSweepThreshold int
+	eventLog             []Event
+	maxEvents            int
+	subscribers          []chan struct{}
 }
 
 // NewProcessor creates a new Processor. eventCh is the source of raw events.
@@ -30,12 +38,15 @@ func NewProcessor(eventCh chan Event, dedupTTL time.Duration, maxEvents int) *Pr
 		maxEvents = 10000
 	}
 	return &Processor{
-		eventCh:   eventCh,
-		promptCh:  make(chan Prompt, 100),
-		prompts:   make(map[string]*Prompt),
-		dedup:     make(map[string]time.Time),
-		dedupTTL:  dedupTTL,
-		maxEvents: maxEvents,
+		eventCh:              eventCh,
+		promptCh:             make(chan Prompt, 100),
+		prompts:              make(map[string]*Prompt),
+		dedup:                make(map[string]time.Time),
+		dedupTTL:             dedupTTL,
+		lastSweep:            time.Now(),
+		dedupSweepThreshold:  sweepMapThreshold,
+		promptSweepThreshold: sweepMapThreshold,
+		maxEvents:            maxEvents,
 	}
 }
 
@@ -53,6 +64,23 @@ func (p *Processor) Subscribe() <-chan struct{} {
 	p.subscribers = append(p.subscribers, ch)
 	p.mu.Unlock()
 	return ch
+}
+
+// Unsubscribe removes a subscriber channel previously returned by Subscribe.
+func (p *Processor) Unsubscribe(ch <-chan struct{}) {
+	if p == nil || ch == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, sub := range p.subscribers {
+		if sub == ch {
+			copy(p.subscribers[i:], p.subscribers[i+1:])
+			p.subscribers[len(p.subscribers)-1] = nil
+			p.subscribers = p.subscribers[:len(p.subscribers)-1]
+			return
+		}
+	}
 }
 
 // NotifyChanged signals subscribers that related observable state has changed.
@@ -85,23 +113,10 @@ func (p *Processor) HandleEvent(e Event) {
 // Denied events that still need review create review prompts; other events do not.
 // The returned Event contains the assigned ID, timestamp, and normalized decision.
 func (p *Processor) RecordEvent(e Event) (Event, bool) {
-	e.Timestamp = time.Now()
+	e = cloneEvent(e)
+	now := time.Now()
+	e.Timestamp = now
 
-	decisionKey := e.Decision
-	if decisionKey == "" {
-		decisionKey = "pending"
-	}
-	dedupKey := fmt.Sprintf("%d|%s|%s|%s", e.Type, e.Executable, dedupResource(e), decisionKey)
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if last, seen := p.dedup[dedupKey]; seen && time.Since(last) < p.dedupTTL {
-		return Event{}, false
-	}
-	p.dedup[dedupKey] = time.Now()
-
-	e.ID = generateEventID()
 	if e.Decision == "" {
 		e.Decision = "pending"
 	}
@@ -111,55 +126,89 @@ func (p *Processor) RecordEvent(e Event) (Event, bool) {
 		e.NeedsReview = false
 	}
 
+	decisionKey := strings.ToLower(strings.TrimSpace(e.Decision))
+	dedupKey := fmt.Sprintf("%d|%d|%d|%t|%t|%s|%s|%s",
+		e.Type, e.PID, e.UID, e.Tainted, e.NeedsReview, e.Executable, dedupResource(e), decisionKey)
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if last, seen := p.dedup[dedupKey]; seen && now.Sub(last) < p.dedupTTL {
+		return Event{}, false
+	}
+	p.dedup[dedupKey] = now
+
+	e.ID = generateEventID()
+
 	p.eventLog = append(p.eventLog, e)
 	if len(p.eventLog) > p.maxEvents {
 		excess := len(p.eventLog) - p.maxEvents
-		p.eventLog = p.eventLog[excess:]
+		for i := 0; i < excess; i++ {
+			delete(p.prompts, p.eventLog[i].ID)
+		}
+		copy(p.eventLog, p.eventLog[excess:])
+		clear(p.eventLog[p.maxEvents:])
+		p.eventLog = p.eventLog[:p.maxEvents]
 	}
 
-	now := time.Now()
-	for k, ts := range p.dedup {
-		if now.Sub(ts) >= p.dedupTTL {
-			delete(p.dedup, k)
+	if now.Sub(p.lastSweep) >= sweepInterval ||
+		len(p.dedup) > p.dedupSweepThreshold ||
+		len(p.prompts) > p.promptSweepThreshold {
+		for k, ts := range p.dedup {
+			if now.Sub(ts) >= p.dedupTTL {
+				delete(p.dedup, k)
+			}
 		}
-	}
 
-	for id, pr := range p.prompts {
-		if pr.Responded && now.Sub(pr.CreatedAt) >= p.dedupTTL {
-			delete(p.prompts, id)
+		for id, pr := range p.prompts {
+			if pr.Responded && now.Sub(pr.CreatedAt) >= p.dedupTTL {
+				delete(p.prompts, id)
+			}
 		}
+		p.lastSweep = now
+		p.dedupSweepThreshold = max(sweepMapThreshold, len(p.dedup)*2)
+		p.promptSweepThreshold = max(sweepMapThreshold, len(p.prompts)*2)
 	}
 
 	if !e.NeedsReview {
 		p.notifySubscribers()
-		return e, true
+		return cloneEvent(e), true
 	}
 
 	prompt := &Prompt{
 		ID:        e.ID,
-		Event:     e,
-		CreatedAt: time.Now(),
+		Event:     cloneEvent(e),
+		CreatedAt: now,
 		Responded: false,
 	}
 	p.prompts[prompt.ID] = prompt
 
 	select {
-	case p.promptCh <- *prompt:
+	case p.promptCh <- clonePrompt(*prompt):
 	default:
 	}
 
 	p.notifySubscribers()
-	return e, true
+	return cloneEvent(e), true
 }
 
 func dedupResource(e Event) string {
 	switch e.Type {
 	case NetworkConnect:
-		host := e.DestinationHost
+		host := strings.TrimSpace(e.DestinationHost)
 		if host == "" {
-			host = e.DestinationIP
-			if parsed := net.ParseIP(host); parsed != nil && parsed.To4() == nil {
-				host = "[" + parsed.String() + "]"
+			host = strings.TrimSpace(e.DestinationIP)
+		}
+		if host != "" {
+			unbracketed := strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+			if parsed := net.ParseIP(unbracketed); parsed != nil {
+				if ip4 := parsed.To4(); ip4 != nil {
+					host = ip4.String()
+				} else {
+					host = "[" + parsed.String() + "]"
+				}
+			} else {
+				host = strings.TrimSuffix(strings.ToLower(host), ".")
 			}
 		}
 		return fmt.Sprintf("%s:%d", host, e.DestinationPort)
@@ -170,24 +219,27 @@ func dedupResource(e Event) string {
 	}
 }
 
-// RespondToPrompt marks a prompt as responded with the given decision.
-// Returns false if the prompt is not found.
+// RespondToPrompt atomically marks an open prompt as responded with the given decision.
+// Returns false if the prompt is not found or has already been responded to.
 func (p *Processor) RespondToPrompt(promptID string, decision string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	pr, ok := p.prompts[promptID]
-	if !ok {
+	if !ok || pr.Responded {
 		return false
 	}
 	pr.Responded = true
 	pr.Event.Decision = decision
-	for i := range p.eventLog {
+	pr.Event.NeedsReview = false
+	for i := len(p.eventLog) - 1; i >= 0; i-- {
 		if p.eventLog[i].ID == pr.Event.ID {
 			p.eventLog[i].Decision = decision
+			p.eventLog[i].NeedsReview = false
 			break
 		}
 	}
+	p.notifySubscribers()
 	return true
 }
 
@@ -207,11 +259,11 @@ func (p *Processor) ReviewEvent(eventID string, action string, reviewedAt time.T
 
 		if pr, ok := p.prompts[eventID]; ok {
 			pr.Responded = true
-			pr.Event = p.eventLog[i]
+			pr.Event = cloneEvent(p.eventLog[i])
 		}
 
 		p.notifySubscribers()
-		return p.eventLog[i], true
+		return cloneEvent(p.eventLog[i]), true
 	}
 
 	return Event{}, false
@@ -226,7 +278,7 @@ func (p *Processor) GetPrompt(id string) (Prompt, bool) {
 	if !ok {
 		return Prompt{}, false
 	}
-	return *pr, true
+	return clonePrompt(*pr), true
 }
 
 // GetEvent retrieves a recorded event by ID.
@@ -236,7 +288,7 @@ func (p *Processor) GetEvent(id string) (Event, bool) {
 
 	for i := len(p.eventLog) - 1; i >= 0; i-- {
 		if p.eventLog[i].ID == id {
-			return p.eventLog[i], true
+			return cloneEvent(p.eventLog[i]), true
 		}
 	}
 	return Event{}, false
@@ -250,7 +302,7 @@ func (p *Processor) PendingPrompts() []Prompt {
 	var pending []Prompt
 	for _, pr := range p.prompts {
 		if !pr.Responded {
-			pending = append(pending, *pr)
+			pending = append(pending, clonePrompt(*pr))
 		}
 	}
 	return pending
@@ -262,7 +314,9 @@ func (p *Processor) Events() []Event {
 	defer p.mu.RUnlock()
 
 	result := make([]Event, len(p.eventLog))
-	copy(result, p.eventLog)
+	for i := range p.eventLog {
+		result[i] = cloneEvent(p.eventLog[i])
+	}
 	return result
 }
 
@@ -287,10 +341,30 @@ func (p *Processor) RecentDeniedEvents(n int) []Event {
 	var result []Event
 	for i := len(p.eventLog) - 1; i >= 0 && len(result) < n; i-- {
 		if strings.EqualFold(p.eventLog[i].Decision, "denied") {
-			result = append(result, p.eventLog[i])
+			result = append(result, cloneEvent(p.eventLog[i]))
 		}
 	}
 	return result
+}
+
+func cloneEvent(e Event) Event {
+	if len(e.ProviderTags) > 0 {
+		tags := make([]string, len(e.ProviderTags))
+		copy(tags, e.ProviderTags)
+		e.ProviderTags = tags
+	} else if e.ProviderTags != nil {
+		e.ProviderTags = []string{}
+	}
+	if e.ReviewedAt != nil {
+		t := *e.ReviewedAt
+		e.ReviewedAt = &t
+	}
+	return e
+}
+
+func clonePrompt(pr Prompt) Prompt {
+	pr.Event = cloneEvent(pr.Event)
+	return pr
 }
 
 // generateEventID returns a random 8-byte hex-encoded string.

@@ -140,6 +140,9 @@ h3 {
 
 .console-mode-tab,
 .mode-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 0;
   background: transparent;
   color: var(--text-secondary);
@@ -163,6 +166,17 @@ h3 {
 .console-mode-tab.active,
 .mode-tab.active {
   background: var(--accent);
+  color: #112038;
+}
+
+.mode-tab .badge {
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.mode-tab.active .badge {
+  background: rgba(17, 32, 56, 0.16);
   color: #112038;
 }
 
@@ -1550,6 +1564,82 @@ h3 {
   white-space: nowrap;
 }
 
+/* ── Taint Graph View ── */
+
+.taint-summary-panel {
+  margin-bottom: 12px;
+}
+
+.taint-header {
+  align-items: center;
+  margin-bottom: 0;
+  flex-wrap: wrap;
+}
+
+.taint-summary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.taint-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.taint-sections {
+  display: grid;
+  gap: 12px;
+}
+
+.taint-table td,
+.taint-table th {
+  padding: 10px 12px;
+}
+
+.taint-table-compact td,
+.taint-table-compact th {
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
+.taint-history-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 1rem;
+  list-style: none;
+}
+
+.taint-history-summary::-webkit-details-marker {
+  display: none;
+}
+
+.taint-history-summary::before {
+  content: "\25B6";
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-right: 8px;
+  transition: transform 140ms ease;
+}
+
+.taint-history-details[open] .taint-history-summary::before {
+  transform: rotate(90deg);
+}
+
+.taint-history-summary > span:first-child {
+  margin-right: auto;
+}
+
+.taint-history-body {
+  margin-top: 12px;
+}
+
 .empty-state {
   padding: 14px 8px;
 }
@@ -1612,10 +1702,10 @@ h3 {
     display: none;
   }
 
-  .data-table th:nth-child(3),
-  .data-table th:nth-child(5),
-  .data-table td:nth-child(3),
-  .data-table td:nth-child(5) {
+  #audit-table th:nth-child(3),
+  #audit-table th:nth-child(5),
+  #audit-table td:nth-child(3),
+  #audit-table td:nth-child(5) {
     display: none;
   }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -19,6 +20,8 @@ const (
 	DecisionAllow uint8 = 1
 	// DecisionDeny blocks file access.
 	DecisionDeny uint8 = 2
+	// DecisionAllowNoTaint permits sensitive file access without tainting the process.
+	DecisionAllowNoTaint uint8 = 3
 	// MaxHostnamePortPolicies is the maximum number of ports stored per hostname template.
 	MaxHostnamePortPolicies = 8
 )
@@ -34,10 +37,14 @@ type Loader struct {
 	objs             auditObjects
 	lsmLink          link.Link
 	networkLSMLink   link.Link
+	sendmsgLSMLink   link.Link
 	dnsLookupLink    link.Link
 	dnsLookupRetLink link.Link
 	execLink         link.Link
+	forkLink         link.Link
 	exitLink         link.Link
+	sysEnterLink     link.Link
+	sysExitLink      link.Link
 }
 
 // CheckBPFLSM verifies that the BPF LSM is enabled in the kernel.
@@ -67,17 +74,24 @@ func Load() (*Loader, error) {
 
 	l := &Loader{}
 
-	if err := loadAuditObjects(&l.objs, nil); err != nil {
+	spec, err := loadAudit()
+	if err != nil {
+		return nil, fmt.Errorf("loading BPF spec: %w", err)
+	}
+	populateKprobeKernelVersions(spec, currentKernelVersionCode())
+	if err := spec.LoadAndAssign(&l.objs, nil); err != nil {
 		return nil, fmt.Errorf("loading BPF objects: %w", err)
 	}
-
-	var err error
+	if err := l.SetDaemonPID(uint32(os.Getpid())); err != nil {
+		l.Close()
+		return nil, fmt.Errorf("setting daemon PID: %w", err)
+	}
 
 	l.lsmLink, err = link.AttachLSM(link.LSMOptions{
 		Program: l.objs.AuditFileOpen,
 	})
 	if err != nil {
-		l.objs.Close()
+		l.Close()
 		return nil, fmt.Errorf("attaching LSM hook: %w", err)
 	}
 
@@ -85,30 +99,56 @@ func Load() (*Loader, error) {
 		Program: l.objs.AuditSocketConnect,
 	})
 	if err != nil {
-		l.lsmLink.Close()
-		l.objs.Close()
+		l.Close()
 		return nil, fmt.Errorf("attaching network LSM hook: %w", err)
+	}
+
+	l.sendmsgLSMLink, err = link.AttachLSM(link.LSMOptions{
+		Program: l.objs.AuditSocketSendmsg,
+	})
+	if err != nil {
+		l.Close()
+		return nil, fmt.Errorf("attaching sendmsg LSM hook: %w", err)
 	}
 
 	l.execLink, err = link.AttachTracing(link.TracingOptions{
 		Program: l.objs.AuditProcessExec,
 	})
 	if err != nil {
-		l.networkLSMLink.Close()
-		l.lsmLink.Close()
-		l.objs.Close()
+		l.Close()
 		return nil, fmt.Errorf("attaching exec tracepoint: %w", err)
+	}
+
+	l.forkLink, err = link.AttachTracing(link.TracingOptions{
+		Program: l.objs.AuditProcessFork,
+	})
+	if err != nil {
+		l.Close()
+		return nil, fmt.Errorf("attaching fork tracepoint: %w", err)
 	}
 
 	l.exitLink, err = link.AttachTracing(link.TracingOptions{
 		Program: l.objs.AuditProcessExit,
 	})
 	if err != nil {
-		l.execLink.Close()
-		l.networkLSMLink.Close()
-		l.lsmLink.Close()
-		l.objs.Close()
+		l.Close()
 		return nil, fmt.Errorf("attaching exit tracepoint: %w", err)
+	}
+
+	l.sysEnterLink, err = link.AttachTracing(link.TracingOptions{
+		Program: l.objs.AuditSysEnter,
+	})
+	if err != nil {
+		l.Close()
+		return nil, fmt.Errorf("attaching sys_enter tracepoint: %w", err)
+	}
+
+	l.sysExitLink, err = link.AttachTracing(link.TracingOptions{
+		Program: l.objs.AuditSysExit,
+	})
+	if err != nil {
+		l.Close()
+		return nil, fmt.Errorf("attaching sys_exit tracepoint: %w", err)
 	}
 
 	if err := l.attachDNSLookupUprobe(); err != nil {
@@ -128,12 +168,29 @@ func inodeKey(dev uint32, inode uint64) auditInodeKey {
 	}
 }
 
-func policyKey(pidTgid uint64, dev uint32, inode uint64) auditPolicyKey {
+func policyKey(tgid uint32, dev uint32, inode uint64) auditPolicyKey {
 	return auditPolicyKey{
-		PidTgid: pidTgid,
-		Dev:     dev,
-		Inode:   inode,
+		Tgid:  tgid,
+		Dev:   dev,
+		Inode: inode,
 	}
+}
+
+func executableFilePolicyKey(exeDev uint32, exeInode uint64, fileDev uint32, fileInode uint64) auditExecutableFilePolicyKey {
+	return auditExecutableFilePolicyKey{
+		ExeDev:    exeDev,
+		FileDev:   fileDev,
+		ExeInode:  exeInode,
+		FileInode: fileInode,
+	}
+}
+
+func tgidFromPIDTgid(pidTgid uint64) uint32 {
+	tgid := uint32(pidTgid >> 32)
+	if tgid == 0 {
+		tgid = uint32(pidTgid)
+	}
+	return tgid
 }
 
 func networkPolicyKey(tgid uint32, family uint16, ip string, port uint16) (auditNetworkPolicyKey, error) {
@@ -275,6 +332,21 @@ func copyNetworkAddr(dst []byte, addr netip.Addr) {
 	}
 }
 
+// SetEnforcementPaused updates the kernel runtime_config map to pause or resume enforcement.
+func (l *Loader) SetEnforcementPaused(paused bool) error {
+	var val uint8
+	if paused {
+		val = 1
+	}
+	return l.objs.RuntimeConfig.Update(uint32(0), val, ebpf.UpdateAny)
+}
+
+// SetDaemonPID records the daemon's own TGID in the kernel daemon_pid map so
+// BPF hooks never audit, taint, or block the daemon itself.
+func (l *Loader) SetDaemonPID(tgid uint32) error {
+	return l.objs.DaemonPid.Update(uint32(0), tgid, ebpf.UpdateAny)
+}
+
 // AddSensitiveInode marks a file as sensitive in the BPF map.
 func (l *Loader) AddSensitiveInode(dev uint32, inode uint64) error {
 	return l.objs.SensitiveInodes.Update(inodeKey(dev, inode), uint8(1), ebpf.UpdateAny)
@@ -298,14 +370,34 @@ func (l *Loader) RemoveSensitiveInode(dev uint32, inode uint64) error {
 	return l.objs.SensitiveInodes.Delete(inodeKey(dev, inode))
 }
 
+// SetFilePolicy sets an access policy for a process tgid and file.
+func (l *Loader) SetFilePolicy(tgid uint32, dev uint32, inode uint64, decision uint8) error {
+	return l.objs.FilePolicy.Update(policyKey(tgid, dev, inode), decision, ebpf.UpdateAny)
+}
+
+// DeleteFilePolicy removes an access policy for a process tgid and file.
+func (l *Loader) DeleteFilePolicy(tgid uint32, dev uint32, inode uint64) error {
+	return l.objs.FilePolicy.Delete(policyKey(tgid, dev, inode))
+}
+
 // SetPolicy sets an access policy for a specific process and file.
 func (l *Loader) SetPolicy(pidTgid uint64, dev uint32, inode uint64, decision uint8) error {
-	return l.objs.FilePolicy.Update(policyKey(pidTgid, dev, inode), decision, ebpf.UpdateAny)
+	return l.SetFilePolicy(tgidFromPIDTgid(pidTgid), dev, inode, decision)
 }
 
 // DeletePolicy removes an access policy for a specific process and file.
 func (l *Loader) DeletePolicy(pidTgid uint64, dev uint32, inode uint64) error {
-	return l.objs.FilePolicy.Delete(policyKey(pidTgid, dev, inode))
+	return l.DeleteFilePolicy(tgidFromPIDTgid(pidTgid), dev, inode)
+}
+
+// SetExecutableFilePolicy sets a file access policy keyed by executable and file identity.
+func (l *Loader) SetExecutableFilePolicy(exeDev uint32, exeInode uint64, fileDev uint32, fileInode uint64, decision uint8) error {
+	return l.objs.ExecutableFilePolicy.Update(executableFilePolicyKey(exeDev, exeInode, fileDev, fileInode), decision, ebpf.UpdateAny)
+}
+
+// DeleteExecutableFilePolicy removes a file access policy keyed by executable and file identity.
+func (l *Loader) DeleteExecutableFilePolicy(exeDev uint32, exeInode uint64, fileDev uint32, fileInode uint64) error {
+	return l.objs.ExecutableFilePolicy.Delete(executableFilePolicyKey(exeDev, exeInode, fileDev, fileInode))
 }
 
 // AddTaintedProcess marks a process as tainted in the BPF map.
@@ -477,20 +569,25 @@ func (l *Loader) ExecEventReader() (*ringbuf.Reader, error) {
 	return ringbuf.NewReader(l.objs.ExecEvents)
 }
 
+// ForkEventReader returns a ringbuf reader for tainted process fork events.
+func (l *Loader) ForkEventReader() (*ringbuf.Reader, error) {
+	return ringbuf.NewReader(l.objs.ForkEvents)
+}
+
 // ExitEventReader returns a ringbuf reader for process exit events.
 func (l *Loader) ExitEventReader() (*ringbuf.Reader, error) {
 	return ringbuf.NewReader(l.objs.ExitEvents)
 }
 
-// DeletePoliciesForPID removes all policy entries for a given pid_tgid.
-func (l *Loader) DeletePoliciesForPID(pidTgid uint64) error {
+// DeleteFilePoliciesForTGID removes all file policy entries for a given tgid.
+func (l *Loader) DeleteFilePoliciesForTGID(tgid uint32) error {
 	var key auditPolicyKey
 	var val uint8
 	var toDelete []auditPolicyKey
 
 	iter := l.objs.FilePolicy.Iterate()
 	for iter.Next(&key, &val) {
-		if key.PidTgid == pidTgid {
+		if key.Tgid == tgid {
 			toDelete = append(toDelete, key)
 		}
 	}
@@ -499,11 +596,16 @@ func (l *Loader) DeletePoliciesForPID(pidTgid uint64) error {
 	}
 
 	for _, k := range toDelete {
-		if err := l.objs.FilePolicy.Delete(k); err != nil {
+		if err := l.objs.FilePolicy.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			return fmt.Errorf("deleting policy key: %w", err)
 		}
 	}
 	return nil
+}
+
+// DeletePoliciesForPID removes all policy entries for a given pid_tgid.
+func (l *Loader) DeletePoliciesForPID(pidTgid uint64) error {
+	return l.DeleteFilePoliciesForTGID(tgidFromPIDTgid(pidTgid))
 }
 
 // DeleteNetworkPoliciesForPID removes all network policy entries for a given tgid.
@@ -523,7 +625,7 @@ func (l *Loader) DeleteNetworkPoliciesForPID(tgid uint32) error {
 	}
 
 	for _, k := range toDelete {
-		if err := l.objs.NetworkPolicy.Delete(k); err != nil {
+		if err := l.objs.NetworkPolicy.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			return fmt.Errorf("deleting network policy key: %w", err)
 		}
 	}
@@ -533,34 +635,23 @@ func (l *Loader) DeleteNetworkPoliciesForPID(tgid uint32) error {
 // Close detaches all BPF programs and closes all resources.
 func (l *Loader) Close() error {
 	var firstErr error
-	if l.dnsLookupLink != nil {
-		if err := l.dnsLookupLink.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
+	links := []link.Link{
+		l.dnsLookupLink,
+		l.dnsLookupRetLink,
+		l.sysExitLink,
+		l.sysEnterLink,
+		l.exitLink,
+		l.forkLink,
+		l.execLink,
+		l.sendmsgLSMLink,
+		l.networkLSMLink,
+		l.lsmLink,
 	}
-	if l.dnsLookupRetLink != nil {
-		if err := l.dnsLookupRetLink.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if l.exitLink != nil {
-		if err := l.exitLink.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if l.execLink != nil {
-		if err := l.execLink.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if l.networkLSMLink != nil {
-		if err := l.networkLSMLink.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	if l.lsmLink != nil {
-		if err := l.lsmLink.Close(); err != nil && firstErr == nil {
-			firstErr = err
+	for _, lnk := range links {
+		if lnk != nil {
+			if err := lnk.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	if err := l.objs.Close(); err != nil && firstErr == nil {
@@ -596,10 +687,15 @@ func findLibcSharedObject() (string, error) {
 	candidates := []string{
 		"/lib/x86_64-linux-gnu/libc.so.6",
 		"/usr/lib/x86_64-linux-gnu/libc.so.6",
+		"/lib/aarch64-linux-gnu/libc.so.6",
+		"/usr/lib/aarch64-linux-gnu/libc.so.6",
+		"/lib/ld-musl-x86_64.so.1",
+		"/lib/ld-musl-aarch64.so.1",
 		"/lib64/libc.so.6",
 		"/usr/lib64/libc.so.6",
 		"/lib/libc.so.6",
 		"/usr/lib/libc.so.6",
+		"/usr/lib/libc.so",
 	}
 	for _, candidate := range candidates {
 		info, err := os.Stat(candidate)
@@ -612,6 +708,76 @@ func findLibcSharedObject() (string, error) {
 		return candidate, nil
 	}
 	return "", fmt.Errorf("libc shared object not found")
+}
+
+const magicKernelVersion uint32 = 0xFFFFFFFE
+
+// currentKernelVersionCode computes the Linux KERNEL_VERSION(major, minor, patch)
+// code via uname(2) instead of cilium/ebpf's default vDSO /proc/self/mem probe,
+// which fails with EACCES when the process is non-dumpable (PR_SET_DUMPABLE=0).
+func currentKernelVersionCode() uint32 {
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err == nil {
+		if kv, ok := parseKernelReleaseVersionCode(unix.ByteSliceToString(uts.Release[:])); ok {
+			return kv
+		}
+	}
+	// BPF LSM requires Linux >= 5.7 and Linux >= 5.0 ignores attr.kern_version;
+	// returning a non-zero fallback prevents cilium/ebpf from opening /proc/self/mem.
+	return (5 << 16) | (7 << 8)
+}
+
+func parseKernelReleaseVersionCode(release string) (uint32, bool) {
+	var parts [3]uint32
+	idx := 0
+	i := 0
+	for idx < 3 && i < len(release) {
+		start := i
+		var v uint32
+		for i < len(release) && release[i] >= '0' && release[i] <= '9' {
+			if v > 65535 {
+				return 0, false
+			}
+			v = v*10 + uint32(release[i]-'0')
+			i++
+		}
+		if i == start {
+			break
+		}
+		parts[idx] = v
+		idx++
+		if i < len(release) && release[i] == '.' {
+			i++
+			continue
+		}
+		break
+	}
+	if idx < 2 || parts[0] > 65535 {
+		return 0, false
+	}
+	major, minor, patch := parts[0], parts[1], parts[2]
+	if minor > 255 {
+		minor = 255
+	}
+	if patch > 255 {
+		patch = 255
+	}
+	code := (major << 16) | (minor << 8) | patch
+	if code == 0 || code == magicKernelVersion {
+		return 0, false
+	}
+	return code, true
+}
+
+func populateKprobeKernelVersions(spec *ebpf.CollectionSpec, kv uint32) {
+	if spec == nil || kv == 0 || kv == magicKernelVersion {
+		return
+	}
+	for _, prog := range spec.Programs {
+		if prog.Type == ebpf.Kprobe && (prog.KernelVersion == 0 || prog.KernelVersion == magicKernelVersion) {
+			prog.KernelVersion = kv
+		}
+	}
 }
 
 // splitComma splits a comma-separated string into trimmed parts.

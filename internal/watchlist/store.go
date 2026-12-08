@@ -1,10 +1,14 @@
 package watchlist
 
 import (
+	"bytes"
+	"crypto/sha256"
+	_ "embed"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"sort"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -13,11 +17,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+//go:embed default_watchlist.yaml
+var defaultWatchlistYAML []byte
+
 // Store provides thread-safe access to a watchlist persisted as a YAML file.
 type Store struct {
-	mu   sync.RWMutex
-	path string
-	wl   Watchlist
+	mu           sync.RWMutex
+	path         string
+	wl           Watchlist
+	lastDiskHash [32]byte
+	hasDiskHash  bool
 }
 
 // NewStore loads a watchlist from the given YAML file path. If the file does
@@ -49,6 +58,10 @@ func NewStore(path string) (*Store, error) {
 	if err := s.ensureIDs(); err != nil {
 		return nil, err
 	}
+	if !s.hasDiskHash {
+		s.lastDiskHash = sha256.Sum256(data)
+		s.hasDiskHash = true
+	}
 
 	return s, nil
 }
@@ -74,12 +87,26 @@ func (s *Store) GetText() (string, error) {
 
 // Save replaces the in-memory watchlist and persists it to disk.
 func (s *Store) Save(wl Watchlist) error {
+	if err := validateWatchlist(&wl); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.wl = wl
+	prev := s.copyLocked()
+	prevHash := s.lastDiskHash
+	prevHasHash := s.hasDiskHash
+
+	s.wl = copyWatchlist(wl)
 	assignMissingIDs(&s.wl)
-	return s.writeLocked()
+	if err := s.writeLocked(); err != nil {
+		s.wl = prev
+		s.lastDiskHash = prevHash
+		s.hasDiskHash = prevHasHash
+		return err
+	}
+	return nil
 }
 
 // Path returns the filesystem path of the watchlist file.
@@ -91,20 +118,40 @@ func (s *Store) Path() string {
 // any missing IDs, and persists to disk.
 func (s *Store) SaveText(text string) error {
 	var wl Watchlist
-	if err := yaml.Unmarshal([]byte(text), &wl); err != nil {
-		return fmt.Errorf("parse watchlist text: %w", err)
+	if strings.TrimSpace(text) != "" {
+		dec := yaml.NewDecoder(strings.NewReader(text))
+		dec.KnownFields(true)
+		if err := dec.Decode(&wl); err != nil && !errors.Is(err, io.EOF) {
+			return fmt.Errorf("parse watchlist text: %w", err)
+		}
+	}
+	if err := validateWatchlist(&wl); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	prev := s.copyLocked()
+	prevHash := s.lastDiskHash
+	prevHasHash := s.hasDiskHash
+
 	s.wl = wl
 	assignMissingIDs(&s.wl)
-	return s.writeLocked()
+	if err := s.writeLocked(); err != nil {
+		s.wl = prev
+		s.lastDiskHash = prevHash
+		s.hasDiskHash = prevHasHash
+		return err
+	}
+	return nil
 }
 
 // Reload refreshes the in-memory watchlist from disk.
 func (s *Store) Reload() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	var wl Watchlist
 
 	data, err := os.ReadFile(s.path)
@@ -117,43 +164,59 @@ func (s *Store) Reload() error {
 		return fmt.Errorf("parse watchlist: %w", err)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	prev := s.copyLocked()
+	prevHash := s.lastDiskHash
+	prevHasHash := s.hasDiskHash
 
 	s.wl = wl
 	if assignMissingIDs(&s.wl) {
-		return s.writeLocked()
+		if writeErr := s.writeLocked(); writeErr != nil {
+			s.wl = prev
+			s.lastDiskHash = prevHash
+			s.hasDiskHash = prevHasHash
+			return writeErr
+		}
+		return nil
+	}
+	if err == nil {
+		s.lastDiskHash = sha256.Sum256(data)
+		s.hasDiskHash = true
 	}
 	return nil
 }
 
-// DefaultWatchlist returns a watchlist with commonly sensitive file and
-// network entries.
-func DefaultWatchlist() Watchlist {
-	return Watchlist{
-		Files: []WatchlistEntry{
-			{Path: "~/.aws/credentials"},
-			{Path: "~/.aws/config"},
-			{Path: "~/.azure/**"},
-			{Path: "~/.config/gcloud/application_default_credentials.json"},
-			{Path: "~/.docker/config.json"},
-			{Path: "~/.kube/config"},
-			{Path: "~/.bash_history"},
-			{Path: "~/.config/gh/hosts.yml"},
-			{Path: "~/.git-credentials"},
-			{Path: "~/.netrc"},
-			{Path: "~/.zsh_history"},
-			{Path: "~/.ssh/*"},
-			{Path: "/etc/shadow"},
-			{Path: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"},
-			{Path: "/var/run/secrets/kubernetes.io/serviceaccount/token"},
-		},
-		Network: []WatchlistEntry{
-			{Destination: "github.com:443"},
-			{Destination: "api.openai.com:443"},
-			{Destination: "registry.npmjs.org:443"},
-		},
+// HasChangedOnDisk reports whether the watchlist file on disk differs from
+// the last contents written or loaded by this Store.
+func (s *Store) HasChangedOnDisk() (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, fmt.Errorf("read watchlist: %w", err)
 	}
+	if !s.hasDiskHash {
+		return true, nil
+	}
+	return sha256.Sum256(data) != s.lastDiskHash, nil
+}
+
+// DefaultWatchlist returns a watchlist loaded from the embedded
+// default_watchlist.yaml file.
+func DefaultWatchlist() Watchlist {
+	var wl Watchlist
+	dec := yaml.NewDecoder(bytes.NewReader(defaultWatchlistYAML))
+	dec.KnownFields(true)
+	if err := dec.Decode(&wl); err != nil && !errors.Is(err, io.EOF) {
+		panic(fmt.Sprintf("parse embedded default_watchlist.yaml: %v", err))
+	}
+	if err := validateWatchlist(&wl); err != nil {
+		panic(fmt.Sprintf("validate embedded default_watchlist.yaml: %v", err))
+	}
+	return wl
 }
 
 // ensureIDs assigns missing IDs and re-saves the file if any were added.
@@ -165,42 +228,93 @@ func (s *Store) ensureIDs() error {
 	return nil
 }
 
+func collectUsedIDs(wl *Watchlist) map[string]struct{} {
+	used := make(map[string]struct{})
+	for _, entries := range [][]WatchlistEntry{wl.Files, wl.Network, wl.Executables} {
+		for _, e := range entries {
+			if e.ID != "" {
+				used[e.ID] = struct{}{}
+			}
+			for _, r := range e.Rules {
+				if r.ID != "" {
+					used[r.ID] = struct{}{}
+				}
+			}
+		}
+	}
+	return used
+}
+
+func nextUniqueID(used map[string]struct{}) string {
+	for {
+		id := GenerateID()
+		if _, exists := used[id]; !exists {
+			used[id] = struct{}{}
+			return id
+		}
+	}
+}
+
+func validateRule(r Rule) error {
+	if r.Decision != "" && !strings.EqualFold(r.Decision, "allow") && !strings.EqualFold(r.Decision, "deny") {
+		return fmt.Errorf("invalid rule decision %q: must be allow or deny", r.Decision)
+	}
+	if r.Type != "" && r.Type != "file" && r.Type != "network" {
+		return fmt.Errorf("invalid rule type %q: must be file or network", r.Type)
+	}
+	return nil
+}
+
+func validateWatchlist(wl *Watchlist) error {
+	for _, entries := range [][]WatchlistEntry{wl.Files, wl.Network, wl.Executables} {
+		for _, e := range entries {
+			for _, r := range e.Rules {
+				if err := validateRule(r); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // assignMissingIDs fills in empty IDs on entries and rules. Returns true if
 // any ID was generated.
 func assignMissingIDs(wl *Watchlist) bool {
+	used := collectUsedIDs(wl)
 	changed := false
 	for i := range wl.Files {
 		if wl.Files[i].ID == "" {
-			wl.Files[i].ID = GenerateID()
+			wl.Files[i].ID = nextUniqueID(used)
 			changed = true
 		}
 		for j := range wl.Files[i].Rules {
 			if wl.Files[i].Rules[j].ID == "" {
-				wl.Files[i].Rules[j].ID = GenerateID()
+				wl.Files[i].Rules[j].ID = nextUniqueID(used)
 				changed = true
 			}
 		}
 	}
 	for i := range wl.Network {
 		if wl.Network[i].ID == "" {
-			wl.Network[i].ID = GenerateID()
+			wl.Network[i].ID = nextUniqueID(used)
 			changed = true
 		}
 		for j := range wl.Network[i].Rules {
 			if wl.Network[i].Rules[j].ID == "" {
-				wl.Network[i].Rules[j].ID = GenerateID()
+				wl.Network[i].Rules[j].ID = nextUniqueID(used)
 				changed = true
 			}
 		}
 	}
 	for i := range wl.Executables {
 		if wl.Executables[i].ID == "" {
-			wl.Executables[i].ID = GenerateID()
+			wl.Executables[i].ID = nextUniqueID(used)
 			changed = true
 		}
 		for j := range wl.Executables[i].Rules {
 			if wl.Executables[i].Rules[j].ID == "" {
-				wl.Executables[i].Rules[j].ID = GenerateID()
+				wl.Executables[i].Rules[j].ID = nextUniqueID(used)
 				changed = true
 			}
 		}
@@ -215,30 +329,36 @@ func (s *Store) writeLocked() error {
 	if err != nil {
 		return fmt.Errorf("marshal watchlist: %w", err)
 	}
-	if err := os.WriteFile(s.path, data, 0600); err != nil {
+	if err := userctx.WriteFileOwnedAtomic(s.path, data, 0600, ".watchlist-*.tmp"); err != nil {
 		return fmt.Errorf("write watchlist: %w", err)
 	}
+	s.lastDiskHash = sha256.Sum256(data)
+	s.hasDiskHash = true
 	return nil
 }
 
 // copyLocked returns a deep copy of the watchlist. Caller must hold at least
 // a read lock.
 func (s *Store) copyLocked() Watchlist {
-	wl := Watchlist{
-		Files:       make([]WatchlistEntry, len(s.wl.Files)),
-		Network:     make([]WatchlistEntry, len(s.wl.Network)),
-		Executables: make([]WatchlistEntry, len(s.wl.Executables)),
+	return copyWatchlist(s.wl)
+}
+
+func copyWatchlist(wl Watchlist) Watchlist {
+	out := Watchlist{
+		Files:       make([]WatchlistEntry, len(wl.Files)),
+		Network:     make([]WatchlistEntry, len(wl.Network)),
+		Executables: make([]WatchlistEntry, len(wl.Executables)),
 	}
-	for i, e := range s.wl.Files {
-		wl.Files[i] = copyEntry(e)
+	for i, e := range wl.Files {
+		out.Files[i] = copyEntry(e)
 	}
-	for i, e := range s.wl.Network {
-		wl.Network[i] = copyEntry(e)
+	for i, e := range wl.Network {
+		out.Network[i] = copyEntry(e)
 	}
-	for i, e := range s.wl.Executables {
-		wl.Executables[i] = copyEntry(e)
+	for i, e := range wl.Executables {
+		out.Executables[i] = copyEntry(e)
 	}
-	return wl
+	return out
 }
 
 // sectionEntries returns a pointer to the slice for the given section name.
@@ -261,6 +381,12 @@ var errInvalidSection = fmt.Errorf("invalid section: must be files, network, or 
 // AddEntry adds an entry to the given section, auto-generates an ID, saves,
 // and returns the entry with its ID.
 func (s *Store) AddEntry(section string, entry WatchlistEntry) (WatchlistEntry, error) {
+	for _, r := range entry.Rules {
+		if err := validateRule(r); err != nil {
+			return WatchlistEntry{}, err
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -269,15 +395,34 @@ func (s *Store) AddEntry(section string, entry WatchlistEntry) (WatchlistEntry, 
 		return WatchlistEntry{}, errInvalidSection
 	}
 
-	if entry.ID == "" {
-		entry.ID = GenerateID()
+	prev := s.copyLocked()
+	prevHash := s.lastDiskHash
+	prevHasHash := s.hasDiskHash
+
+	cloned := copyEntry(entry)
+	used := collectUsedIDs(&s.wl)
+	if cloned.ID == "" {
+		cloned.ID = nextUniqueID(used)
+	} else {
+		used[cloned.ID] = struct{}{}
 	}
-	*entries = append(*entries, entry)
+	for i := range cloned.Rules {
+		if cloned.Rules[i].ID == "" {
+			cloned.Rules[i].ID = nextUniqueID(used)
+		} else {
+			used[cloned.Rules[i].ID] = struct{}{}
+		}
+	}
+
+	*entries = append(*entries, cloned)
 
 	if err := s.writeLocked(); err != nil {
+		s.wl = prev
+		s.lastDiskHash = prevHash
+		s.hasDiskHash = prevHasHash
 		return WatchlistEntry{}, err
 	}
-	return entry, nil
+	return copyEntry(cloned), nil
 }
 
 // RemoveEntry removes an entry by ID from the given section.
@@ -290,13 +435,23 @@ func (s *Store) RemoveEntry(section, entryID string) error {
 		return errInvalidSection
 	}
 
+	prev := s.copyLocked()
+	prevHash := s.lastDiskHash
+	prevHasHash := s.hasDiskHash
+
 	updated, ok := removeEntryFromSlice(*entries, entryID)
 	if !ok {
 		return fmt.Errorf("entry %s not found in section %s", entryID, section)
 	}
 	*entries = updated
 
-	return s.writeLocked()
+	if err := s.writeLocked(); err != nil {
+		s.wl = prev
+		s.lastDiskHash = prevHash
+		s.hasDiskHash = prevHasHash
+		return err
+	}
+	return nil
 }
 
 // AddRule adds a rule to the entry identified by entryID within the given section.
@@ -304,6 +459,10 @@ func (s *Store) RemoveEntry(section, entryID string) error {
 // entries) or the same resource+type (for executable-centric entries), the existing
 // rule's decision is updated instead of creating a duplicate.
 func (s *Store) AddRule(section, entryID string, rule Rule) (Rule, error) {
+	if err := validateRule(rule); err != nil {
+		return Rule{}, err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -312,33 +471,66 @@ func (s *Store) AddRule(section, entryID string, rule Rule) (Rule, error) {
 		return Rule{}, errInvalidSection
 	}
 
+	cloned := cloneRule(rule)
+	if cloned.Order < 0 {
+		cloned.Order = 0
+	}
+
 	for i := range *entries {
 		if (*entries)[i].ID != entryID {
 			continue
 		}
 
-		// Check for an existing rule that covers the same scope.
+		prev := s.copyLocked()
+		prevHash := s.lastDiskHash
+		prevHasHash := s.hasDiskHash
+
+		// Compute maxOrder across all existing rules in this entry first.
+		maxOrder := 0
 		for j := range (*entries)[i].Rules {
-			existing := &(*entries)[i].Rules[j]
-			if rulesOverlap(section, existing, &rule) {
-				existing.Decision = rule.Decision
-				existing.Expires = rule.Expires
-				existing.Order = rule.Order
-				if err := s.writeLocked(); err != nil {
-					return Rule{}, err
-				}
-				return *existing, nil
+			if ord := effectiveRuleOrder((*entries)[i].Rules[j].Order); ord > maxOrder {
+				maxOrder = ord
 			}
 		}
 
-		if rule.ID == "" {
-			rule.ID = GenerateID()
+		// Check for an existing rule that covers the same scope.
+		for j := range (*entries)[i].Rules {
+			existing := &(*entries)[i].Rules[j]
+			if rulesOverlap(section, existing, &cloned) {
+				existing.Decision = cloned.Decision
+				existing.Expires = cloned.Expires
+				existing.NoTaint = cloned.NoTaint
+				existing.Enabled = cloned.Enabled
+				if cloned.Order > 0 {
+					existing.Order = cloned.Order
+				} else if maxOrder > 0 {
+					existing.Order = maxOrder + 1
+				}
+				if err := s.writeLocked(); err != nil {
+					s.wl = prev
+					s.lastDiskHash = prevHash
+					s.hasDiskHash = prevHasHash
+					return Rule{}, err
+				}
+				return cloneRule(*existing), nil
+			}
 		}
-		(*entries)[i].Rules = append((*entries)[i].Rules, rule)
+
+		if cloned.ID == "" {
+			used := collectUsedIDs(&s.wl)
+			cloned.ID = nextUniqueID(used)
+		}
+		if cloned.Order == 0 && maxOrder > 0 {
+			cloned.Order = maxOrder + 1
+		}
+		(*entries)[i].Rules = append((*entries)[i].Rules, cloned)
 		if err := s.writeLocked(); err != nil {
+			s.wl = prev
+			s.lastDiskHash = prevHash
+			s.hasDiskHash = prevHasHash
 			return Rule{}, err
 		}
-		return rule, nil
+		return cloneRule(cloned), nil
 	}
 
 	return Rule{}, fmt.Errorf("entry %s not found in section %s", entryID, section)
@@ -361,15 +553,30 @@ func rulesOverlap(section string, a, b *Rule) bool {
 
 // UpdateRule finds a rule by its globally unique ID across all sections and updates it.
 func (s *Store) UpdateRule(ruleID string, updated Rule) error {
+	if err := validateRule(updated); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	updated.ID = ruleID // preserve original ID
+	prev := s.copyLocked()
+	prevHash := s.lastDiskHash
+	prevHasHash := s.hasDiskHash
 
-	if updateRuleInSlice(&s.wl.Files, ruleID, updated) ||
-		updateRuleInSlice(&s.wl.Network, ruleID, updated) ||
-		updateRuleInSlice(&s.wl.Executables, ruleID, updated) {
-		return s.writeLocked()
+	cloned := cloneRule(updated)
+	cloned.ID = ruleID // preserve original ID
+
+	if updateRuleInSlice(&s.wl.Files, ruleID, cloned) ||
+		updateRuleInSlice(&s.wl.Network, ruleID, cloned) ||
+		updateRuleInSlice(&s.wl.Executables, ruleID, cloned) {
+		if err := s.writeLocked(); err != nil {
+			s.wl = prev
+			s.lastDiskHash = prevHash
+			s.hasDiskHash = prevHasHash
+			return err
+		}
+		return nil
 	}
 
 	return fmt.Errorf("rule %s not found", ruleID)
@@ -377,7 +584,7 @@ func (s *Store) UpdateRule(ruleID string, updated Rule) error {
 
 // ReorderRules sets the Order field on rules within a specific entry based on
 // the provided ordered list of rule IDs. Rules are assigned Order values 1..N
-// matching their position in ruleIDs. Any rules not in ruleIDs keep Order 0.
+// matching their position in ruleIDs. Any rules not in ruleIDs have Order reset to 0.
 func (s *Store) ReorderRules(section, entryID string, ruleIDs []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -392,11 +599,9 @@ func (s *Store) ReorderRules(section, entryID string, ruleIDs []string) error {
 			continue
 		}
 
-		// Build lookup from ruleID -> desired position (1-based).
-		orderMap := make(map[string]int, len(ruleIDs))
-		for pos, id := range ruleIDs {
-			orderMap[id] = pos + 1
-		}
+		prev := s.copyLocked()
+		prevHash := s.lastDiskHash
+		prevHasHash := s.hasDiskHash
 
 		// Reorder the slice to match ruleIDs order, then assign Order values.
 		rules := (*entries)[i].Rules
@@ -410,16 +615,19 @@ func (s *Store) ReorderRules(section, entryID string, ruleIDs []string) error {
 		}
 
 		// Add in the requested order.
-		for pos, id := range ruleIDs {
+		orderPos := 0
+		for _, id := range ruleIDs {
 			if r, ok := rulesByID[id]; ok {
-				r.Order = pos + 1
+				orderPos++
+				r.Order = orderPos
 				reordered = append(reordered, r)
 				delete(rulesByID, id)
 			}
 		}
-		// Append any rules not in ruleIDs (preserve their relative order).
+		// Append any rules not in ruleIDs (preserve their relative order, reset Order to 0).
 		for _, r := range rules {
 			if _, ok := rulesByID[r.ID]; ok {
+				r.Order = 0
 				remaining = append(remaining, r)
 				delete(rulesByID, r.ID)
 			}
@@ -427,7 +635,13 @@ func (s *Store) ReorderRules(section, entryID string, ruleIDs []string) error {
 		reordered = append(reordered, remaining...)
 
 		(*entries)[i].Rules = reordered
-		return s.writeLocked()
+		if err := s.writeLocked(); err != nil {
+			s.wl = prev
+			s.lastDiskHash = prevHash
+			s.hasDiskHash = prevHasHash
+			return err
+		}
+		return nil
 	}
 
 	return fmt.Errorf("entry %s not found in section %s", entryID, section)
@@ -438,10 +652,20 @@ func (s *Store) RemoveRule(ruleID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	prev := s.copyLocked()
+	prevHash := s.lastDiskHash
+	prevHasHash := s.hasDiskHash
+
 	if removeRuleFromSlice(&s.wl.Files, ruleID) ||
 		removeRuleFromSlice(&s.wl.Network, ruleID) ||
 		removeRuleFromSlice(&s.wl.Executables, ruleID) {
-		return s.writeLocked()
+		if err := s.writeLocked(); err != nil {
+			s.wl = prev
+			s.lastDiskHash = prevHash
+			s.hasDiskHash = prevHasHash
+			return err
+		}
+		return nil
 	}
 
 	return fmt.Errorf("rule %s not found", ruleID)
@@ -461,25 +685,32 @@ func (s *Store) FindOrCreateEntry(section, path, destination string) (WatchlistE
 	// Search for existing match
 	for _, e := range *entries {
 		if path != "" && e.Path == path {
-			return e, false, nil
+			return copyEntry(e), false, nil
 		}
 		if destination != "" && e.Destination == destination {
-			return e, false, nil
+			return copyEntry(e), false, nil
 		}
 	}
 
-	// Create new
+	prev := s.copyLocked()
+	prevHash := s.lastDiskHash
+	prevHasHash := s.hasDiskHash
+
+	used := collectUsedIDs(&s.wl)
 	entry := WatchlistEntry{
-		ID:          GenerateID(),
+		ID:          nextUniqueID(used),
 		Path:        path,
 		Destination: destination,
 	}
 	*entries = append(*entries, entry)
 
 	if err := s.writeLocked(); err != nil {
+		s.wl = prev
+		s.lastDiskHash = prevHash
+		s.hasDiskHash = prevHasHash
 		return WatchlistEntry{}, false, err
 	}
-	return entry, true, nil
+	return copyEntry(entry), true, nil
 }
 
 func removeEntryFromSlice(entries []WatchlistEntry, id string) ([]WatchlistEntry, bool) {
@@ -495,7 +726,15 @@ func updateRuleInSlice(entries *[]WatchlistEntry, ruleID string, updated Rule) b
 	for i := range *entries {
 		for j := range (*entries)[i].Rules {
 			if (*entries)[i].Rules[j].ID == ruleID {
-				(*entries)[i].Rules[j] = updated
+				existing := (*entries)[i].Rules[j]
+				next := cloneRule(updated)
+				next.ID = ruleID
+				if next.Order == 0 {
+					next.Order = existing.Order
+				} else if next.Order < 0 {
+					next.Order = 0
+				}
+				(*entries)[i].Rules[j] = next
 				return true
 			}
 		}
@@ -540,28 +779,114 @@ func (s *Store) HasFileEntry(path string) bool {
 	return false
 }
 
-// LookupRule finds the first matching rule for a given executable accessing a resource.
-// It collects candidates from resource-centric entries (files/network) and
-// executable-centric entries, then returns the highest-priority match (lowest Order).
+type patternSpecificity struct {
+	class     int // higher is more specific
+	staticLen int
+}
+
+func (a patternSpecificity) atLeastAsSpecificAs(b patternSpecificity) bool {
+	if a.class != b.class {
+		return a.class > b.class
+	}
+	return a.staticLen >= b.staticLen
+}
+
+func pathPatternSpecificity(pattern string) patternSpecificity {
+	p := filepath.ToSlash(filepath.Clean(expandTildePath(pattern)))
+	if p == "*" || p == "**" || p == "/**" {
+		return patternSpecificity{class: 0, staticLen: 0}
+	}
+	if !strings.ContainsAny(p, "*?[{") {
+		return patternSpecificity{class: 3, staticLen: len(p)}
+	}
+	staticLen := 0
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '*', '?', '[', ']', '{', '}':
+		default:
+			staticLen++
+		}
+	}
+	if strings.Contains(p, "**") {
+		return patternSpecificity{class: 1, staticLen: staticLen}
+	}
+	return patternSpecificity{class: 2, staticLen: staticLen}
+}
+
+func networkPatternSpecificity(pattern string) patternSpecificity {
+	host, port, ok := ParseNetworkResource(pattern)
+	if !ok {
+		return patternSpecificity{class: 0, staticLen: 0}
+	}
+	if host == "*" || host == "**" {
+		if port != 0 {
+			return patternSpecificity{class: 1, staticLen: 1}
+		}
+		return patternSpecificity{class: 0, staticLen: 0}
+	}
+	staticLen := 0
+	for i := 0; i < len(host); i++ {
+		switch host[i] {
+		case '*', '?', '[', ']', '{', '}':
+		default:
+			staticLen++
+		}
+	}
+	class := 2
+	if !strings.ContainsAny(host, "*?[{") {
+		class = 3
+	}
+	if port != 0 {
+		class++
+	}
+	return patternSpecificity{class: class, staticLen: staticLen}
+}
+
+func pickEntryWinningRule(rules []Rule) (Rule, bool) {
+	if len(rules) == 0 {
+		return Rule{}, false
+	}
+	sortRulesForEvaluation(rules)
+	return rules[len(rules)-1], true
+}
+
+// LookupRule finds the highest-priority matching rule for a given executable
+// accessing a resource. Ordering is evaluated per entry (so a broad entry's
+// per-entry Order never overrides a more specific entry's rules), with more
+// specific entries taking precedence within a section and executable-centric
+// entries evaluated after resource-centric entries.
 func (s *Store) LookupRule(executable, resourceType, resourceValue string) (Rule, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	var candidates []Rule
+	var (
+		hasResWinner  bool
+		resWinner     Rule
+		resWinnerSpec patternSpecificity
+	)
 
-	// 1. Collect from resource-centric entries
+	// 1. Evaluate resource-centric entries (files/network)
 	switch resourceType {
 	case "file":
 		for _, entry := range s.wl.Files {
 			if !globMatchPath(entry.Path, resourceValue) {
 				continue
 			}
+			var matched []Rule
 			for _, r := range entry.Rules {
 				if !r.IsEnabled() || r.IsExpired() {
 					continue
 				}
 				if globMatchPath(r.Executable, executable) {
-					candidates = append(candidates, r)
+					matched = append(matched, r)
+				}
+			}
+			if winner, ok := pickEntryWinningRule(matched); ok {
+				spec := pathPatternSpecificity(entry.Path)
+				if !hasResWinner || spec.atLeastAsSpecificAs(resWinnerSpec) {
+					resWinner = winner
+					resWinnerSpec = spec
+					hasResWinner = true
 				}
 			}
 		}
@@ -570,22 +895,37 @@ func (s *Store) LookupRule(executable, resourceType, resourceValue string) (Rule
 			if !MatchesNetworkResource(entry.Destination, resourceValue) {
 				continue
 			}
+			var matched []Rule
 			for _, r := range entry.Rules {
 				if !r.IsEnabled() || r.IsExpired() {
 					continue
 				}
 				if globMatchPath(r.Executable, executable) {
-					candidates = append(candidates, r)
+					matched = append(matched, r)
+				}
+			}
+			if winner, ok := pickEntryWinningRule(matched); ok {
+				spec := networkPatternSpecificity(entry.Destination)
+				if !hasResWinner || spec.atLeastAsSpecificAs(resWinnerSpec) {
+					resWinner = winner
+					resWinnerSpec = spec
+					hasResWinner = true
 				}
 			}
 		}
 	}
 
-	// 2. Collect from executable-centric entries
+	// 2. Evaluate executable-centric entries
+	var (
+		hasExeWinner  bool
+		exeWinner     Rule
+		exeWinnerSpec patternSpecificity
+	)
 	for _, entry := range s.wl.Executables {
 		if !globMatchPath(entry.Path, executable) {
 			continue
 		}
+		var matched []Rule
 		for _, r := range entry.Rules {
 			if !r.IsEnabled() || r.IsExpired() {
 				continue
@@ -595,71 +935,164 @@ func (s *Store) LookupRule(executable, resourceType, resourceValue string) (Rule
 			}
 			if resourceType == "network" {
 				if MatchesNetworkResource(r.Resource, resourceValue) {
-					candidates = append(candidates, r)
+					matched = append(matched, r)
 				}
 				continue
 			}
 			if globMatchPath(r.Resource, resourceValue) {
-				candidates = append(candidates, r)
+				matched = append(matched, r)
+			}
+		}
+		if winner, ok := pickEntryWinningRule(matched); ok {
+			spec := pathPatternSpecificity(entry.Path)
+			if !hasExeWinner || spec.atLeastAsSpecificAs(exeWinnerSpec) {
+				exeWinner = winner
+				exeWinnerSpec = spec
+				hasExeWinner = true
 			}
 		}
 	}
 
-	if len(candidates) == 0 {
-		return Rule{}, false
+	if hasExeWinner {
+		return cloneRule(exeWinner), true
 	}
+	if hasResWinner {
+		return cloneRule(resWinner), true
+	}
+	return Rule{}, false
+}
 
-	// 3. Sort by Order (lowest first); Order==0 treated as unset (sorts last)
-	sort.SliceStable(candidates, func(i, j int) bool {
-		oi, oj := candidates[i].Order, candidates[j].Order
-		if oi == 0 && oj == 0 {
-			return false
-		}
-		if oi == 0 {
-			return false
-		}
-		if oj == 0 {
-			return true
-		}
-		return oi < oj
-	})
+// ShouldSkipTaint reports whether executable reading filePath matches an allow
+// rule with NoTaint enabled.
+func (s *Store) ShouldSkipTaint(executable, filePath string) bool {
+	rule, found := s.LookupRule(executable, "file", filePath)
+	if !found {
+		return false
+	}
+	return strings.EqualFold(rule.Decision, "allow") && rule.NoTaint
+}
 
-	return candidates[0], true
+func expandTildePath(p string) string {
+	if p == "~" {
+		if home := userctx.RealHomeDir(); home != "" {
+			return filepath.Clean(home)
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		if home := userctx.RealHomeDir(); home != "" {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+func canonicalizePatternBestEffort(cleanPattern string) (string, bool) {
+	if !filepath.IsAbs(cleanPattern) {
+		return "", false
+	}
+	if !strings.ContainsAny(cleanPattern, "*?[{") {
+		resolved, err := filepath.EvalSymlinks(cleanPattern)
+		if err != nil {
+			return "", false
+		}
+		resolved = filepath.Clean(resolved)
+		return resolved, resolved != cleanPattern
+	}
+	staticRoot := filepath.Clean(globStaticRoot(cleanPattern))
+	if staticRoot == "" || staticRoot == "/" || staticRoot == "." {
+		return "", false
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(staticRoot)
+	if err != nil {
+		return "", false
+	}
+	resolvedRoot = filepath.Clean(resolvedRoot)
+	if resolvedRoot == staticRoot {
+		return "", false
+	}
+	rel, err := filepath.Rel(staticRoot, cleanPattern)
+	if err != nil {
+		return "", false
+	}
+	return filepath.Clean(filepath.Join(resolvedRoot, rel)), true
+}
+
+func matchCleanPath(cleanPattern, cleanValue string) bool {
+	if cleanPattern == cleanValue {
+		return true
+	}
+	matched, err := doublestar.Match(filepath.ToSlash(cleanPattern), filepath.ToSlash(cleanValue))
+	return err == nil && matched
 }
 
 // globMatchPath matches a pattern against a value using glob semantics.
-// Exact match is checked first, "*" always matches, tilde is expanded to
-// the real home directory, and doublestar.Match handles glob patterns.
+// Empty patterns never match. "*" and "**" match any non-empty value. Tilde
+// (~ or ~/) is expanded to the real home directory, paths are cleaned, and
+// symlinks are canonicalized on a best-effort basis if literal matching fails.
 func globMatchPath(pattern, value string) bool {
-	if pattern == value {
-		return true
-	}
-	if pattern == "*" {
-		return true
-	}
-
-	// Expand tilde
-	if strings.HasPrefix(pattern, "~") {
-		home := userctx.RealHomeDir()
-		pattern = home + pattern[1:]
-	}
-
-	if pattern == value {
-		return true
-	}
-
-	matched, err := doublestar.Match(pattern, value)
-	if err != nil {
+	if pattern == "" || value == "" {
 		return false
 	}
-	return matched
+	if pattern == "*" || pattern == "**" {
+		return true
+	}
+
+	cleanPattern := filepath.Clean(expandTildePath(pattern))
+	cleanValue := filepath.Clean(expandTildePath(value))
+
+	if matchCleanPath(cleanPattern, cleanValue) {
+		return true
+	}
+
+	// Best-effort symlink canonicalization (e.g. /bin/curl -> /usr/bin/curl).
+	var resolvedValue string
+	var hasResolvedValue bool
+	if filepath.IsAbs(cleanValue) {
+		if rv, err := filepath.EvalSymlinks(cleanValue); err == nil {
+			rv = filepath.Clean(rv)
+			if rv != cleanValue {
+				resolvedValue = rv
+				hasResolvedValue = true
+				if matchCleanPath(cleanPattern, resolvedValue) {
+					return true
+				}
+			}
+		}
+	}
+
+	if resolvedPattern, ok := canonicalizePatternBestEffort(cleanPattern); ok {
+		if matchCleanPath(resolvedPattern, cleanValue) {
+			return true
+		}
+		if hasResolvedValue && matchCleanPath(resolvedPattern, resolvedValue) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func cloneRule(r Rule) Rule {
+	c := r
+	if r.Enabled != nil {
+		v := *r.Enabled
+		c.Enabled = &v
+	}
+	if r.Expires != nil {
+		t := *r.Expires
+		c.Expires = &t
+	}
+	return c
 }
 
 func copyEntry(e WatchlistEntry) WatchlistEntry {
 	c := e
 	if len(e.Rules) > 0 {
 		c.Rules = make([]Rule, len(e.Rules))
-		copy(c.Rules, e.Rules)
+		for i, r := range e.Rules {
+			c.Rules[i] = cloneRule(r)
+		}
 	}
 	return c
 }

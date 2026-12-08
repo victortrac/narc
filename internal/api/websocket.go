@@ -1,10 +1,13 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,18 +19,47 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: allowWebSocketOrigin,
 }
 
-const wsAuthTimeout = 5 * time.Second
+const (
+	wsAuthTimeout      = 5 * time.Second
+	wsMaxReadBytes     = 4096
+	wsSendBufferSize   = 64
+	defaultWSPingEvery = 30 * time.Second
+	defaultWSPongWait  = 45 * time.Second
+)
+
+var (
+	wsWriteTimeout = 2 * time.Second
+	wsPingInterval = defaultWSPingEvery
+	wsPongWait     = defaultWSPongWait
+)
+
+type wsClient struct {
+	conn         *websocket.Conn
+	send         chan []byte
+	done         chan struct{}
+	closeOnce    sync.Once
+	writeTimeout time.Duration
+	pingInterval time.Duration
+	pongWait     time.Duration
+}
+
+func (c *wsClient) close() {
+	c.closeOnce.Do(func() {
+		close(c.done)
+		_ = c.conn.Close()
+	})
+}
 
 // Hub manages a set of active WebSocket connections and broadcasts messages to them.
 type Hub struct {
-	mu      sync.Mutex // full Mutex, NOT RWMutex — Broadcast does deletes
-	clients map[*websocket.Conn]bool
+	mu      sync.Mutex
+	clients map[*wsClient]struct{}
 }
 
 // NewHub creates and returns a new Hub.
 func NewHub() *Hub {
 	return &Hub{
-		clients: make(map[*websocket.Conn]bool),
+		clients: make(map[*wsClient]struct{}),
 	}
 }
 
@@ -36,7 +68,85 @@ type wsAuthMessage struct {
 	Token string `json:"token"`
 }
 
+// parseLoopbackHostPort validates that hostport refers to an explicit loopback
+// host (127.0.0.1, localhost, or ::1 / [::1]) with an optional valid port.
+func parseLoopbackHostPort(hostport string) (host string, port string, ok bool) {
+	hostport = strings.TrimSpace(hostport)
+	if hostport == "" {
+		return "", "", false
+	}
+
+	if strings.HasPrefix(hostport, "[") {
+		if strings.HasSuffix(hostport, "]") {
+			inner := hostport[1 : len(hostport)-1]
+			ip := net.ParseIP(inner)
+			if ip == nil || ip.To4() != nil || !ip.Equal(net.IPv6loopback) {
+				return "", "", false
+			}
+			return ip.String(), "", true
+		}
+		h, p, err := net.SplitHostPort(hostport)
+		if err != nil {
+			return "", "", false
+		}
+		if !isValidPort(p) {
+			return "", "", false
+		}
+		ip := net.ParseIP(h)
+		if ip == nil || ip.To4() != nil || !ip.Equal(net.IPv6loopback) {
+			return "", "", false
+		}
+		return ip.String(), p, true
+	}
+
+	if strings.Contains(hostport, ":") {
+		if h, p, err := net.SplitHostPort(hostport); err == nil {
+			if !isValidPort(p) {
+				return "", "", false
+			}
+			if h == "127.0.0.1" {
+				return "127.0.0.1", p, true
+			}
+			if strings.EqualFold(h, "localhost") {
+				return "localhost", p, true
+			}
+			return "", "", false
+		}
+		ip := net.ParseIP(hostport)
+		if ip != nil && ip.To4() == nil && ip.Equal(net.IPv6loopback) {
+			return ip.String(), "", true
+		}
+		return "", "", false
+	}
+
+	if hostport == "127.0.0.1" {
+		return "127.0.0.1", "", true
+	}
+	if strings.EqualFold(hostport, "localhost") {
+		return "localhost", "", true
+	}
+	return "", "", false
+}
+
+func isValidPort(p string) bool {
+	if p == "" {
+		return false
+	}
+	v, err := strconv.ParseUint(p, 10, 16)
+	return err == nil && v > 0
+}
+
+func isLoopbackHost(hostport string) bool {
+	_, _, ok := parseLoopbackHostPort(hostport)
+	return ok
+}
+
 func allowWebSocketOrigin(r *http.Request) bool {
+	reqHost, reqPort, okReq := parseLoopbackHostPort(r.Host)
+	if !okReq {
+		return false
+	}
+
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
@@ -46,8 +156,19 @@ func allowWebSocketOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
+	if originURL.Scheme != "http" && originURL.Scheme != "https" {
+		return false
+	}
+	if originURL.User != nil || originURL.Host == "" {
+		return false
+	}
 
-	return strings.EqualFold(originURL.Host, r.Host)
+	originHost, originPort, okOrigin := parseLoopbackHostPort(originURL.Host)
+	if !okOrigin {
+		return false
+	}
+
+	return strings.EqualFold(originHost, reqHost) && originPort == reqPort
 }
 
 func closeWithPolicyViolation(conn *websocket.Conn) {
@@ -84,7 +205,7 @@ func authenticateWebSocket(conn *websocket.Conn, validToken string) bool {
 		closeWithPolicyViolation(conn)
 		return false
 	}
-	if msg.Type != "auth" || msg.Token != validToken {
+	if msg.Type != "auth" || validToken == "" || subtle.ConstantTimeCompare([]byte(msg.Token), []byte(validToken)) != 1 {
 		closeWithPolicyViolation(conn)
 		return false
 	}
@@ -93,7 +214,7 @@ func authenticateWebSocket(conn *websocket.Conn, validToken string) bool {
 }
 
 // HandleWS upgrades the HTTP connection to WebSocket, authenticates the first
-// client message, then registers the socket and starts a read pump.
+// client message, then registers the socket and starts read and write pumps.
 func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request, validToken string) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -101,7 +222,20 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request, validToken string
 		return
 	}
 
+	// Bound incoming WebSocket frame sizes before reading any unauthenticated data.
+	conn.SetReadLimit(wsMaxReadBytes)
+
 	if !authenticateWebSocket(conn, validToken) {
+		return
+	}
+
+	writeTimeout := wsWriteTimeout
+	pingInterval := wsPingInterval
+	pongWait := wsPongWait
+
+	if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		log.Printf("websocket auth ack deadline error: %v", err)
+		conn.Close()
 		return
 	}
 	if err := conn.WriteJSON(WSMessage{Type: "auth_ok"}); err != nil {
@@ -110,24 +244,82 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request, validToken string
 		return
 	}
 
+	client := &wsClient{
+		conn:         conn,
+		send:         make(chan []byte, wsSendBufferSize),
+		done:         make(chan struct{}),
+		writeTimeout: writeTimeout,
+		pingInterval: pingInterval,
+		pongWait:     pongWait,
+	}
+
 	h.mu.Lock()
-	h.clients[conn] = true
+	h.clients[client] = struct{}{}
 	h.mu.Unlock()
 
-	// Read pump: drain incoming messages and remove client on disconnect.
-	go func() {
-		defer func() {
-			h.mu.Lock()
-			delete(h.clients, conn)
-			h.mu.Unlock()
-			conn.Close()
-		}()
-		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
-				break
+	go h.writePump(client)
+	go h.readPump(client)
+}
+
+func (h *Hub) removeClient(c *wsClient) {
+	h.mu.Lock()
+	delete(h.clients, c)
+	h.mu.Unlock()
+}
+
+func (h *Hub) readPump(c *wsClient) {
+	defer func() {
+		h.removeClient(c)
+		c.close()
+	}()
+
+	if err := c.conn.SetReadDeadline(time.Now().Add(c.pongWait)); err != nil {
+		return
+	}
+	c.conn.SetPongHandler(func(string) error {
+		return c.conn.SetReadDeadline(time.Now().Add(c.pongWait))
+	})
+
+	for {
+		if _, _, err := c.conn.ReadMessage(); err != nil {
+			return
+		}
+		if err := c.conn.SetReadDeadline(time.Now().Add(c.pongWait)); err != nil {
+			return
+		}
+	}
+}
+
+func (h *Hub) writePump(c *wsClient) {
+	ticker := time.NewTicker(c.pingInterval)
+	defer func() {
+		ticker.Stop()
+		h.removeClient(c)
+		c.close()
+	}()
+
+	for {
+		select {
+		case <-c.done:
+			return
+		case data := <-c.send:
+			if err := c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+				log.Printf("hub broadcast write deadline error, removing client: %v", err)
+				return
+			}
+			if err := c.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				log.Printf("hub broadcast write error, removing client: %v", err)
+				return
+			}
+		case <-ticker.C:
+			if err := c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
+				return
+			}
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
 			}
 		}
-	}()
+	}
 }
 
 // WSMessage is a typed WebSocket message wrapper so the client can
@@ -142,8 +334,9 @@ func (h *Hub) BroadcastTyped(msgType string, data any) {
 	h.Broadcast(WSMessage{Type: msgType, Data: data})
 }
 
-// Broadcast sends msg as JSON to every connected client.
-// Clients that fail to receive are removed from the hub.
+// Broadcast sends msg as JSON to every connected client without holding the
+// hub lock across network I/O. Slow clients whose send buffers are full are
+// evicted and closed asynchronously.
 func (h *Hub) Broadcast(msg any) {
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -152,14 +345,20 @@ func (h *Hub) Broadcast(msg any) {
 	}
 
 	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	for conn := range h.clients {
-		if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
-			log.Printf("hub broadcast write error, removing client: %v", err)
-			delete(h.clients, conn)
-			conn.Close()
+	var slow []*wsClient
+	for client := range h.clients {
+		select {
+		case client.send <- data:
+		default:
+			delete(h.clients, client)
+			slow = append(slow, client)
 		}
+	}
+	h.mu.Unlock()
+
+	for _, client := range slow {
+		log.Printf("hub broadcast send buffer full, evicting slow client")
+		client.close()
 	}
 }
 

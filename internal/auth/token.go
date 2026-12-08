@@ -2,6 +2,7 @@ package auth
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -20,27 +21,42 @@ func BootstrapURL(port int, token string) string {
 	return fmt.Sprintf("http://127.0.0.1:%d#token=%s", port, token)
 }
 
+// ReadToken reads an existing auth token from configDir/auth_token without
+// creating configDir or generating a new token file. It returns an error
+// wrapping os.ErrNotExist if the token file is absent, or an error if empty.
+func ReadToken(configDir string) (string, error) {
+	tokenPath := filepath.Join(configDir, tokenFile)
+	data, err := os.ReadFile(tokenPath)
+	if err != nil {
+		return "", fmt.Errorf("reading auth token: %w", err)
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" {
+		return "", fmt.Errorf("auth token file %s is empty", tokenPath)
+	}
+	return token, nil
+}
+
 // EnsureToken reads an existing auth token from configDir/auth_token, or
 // generates a new one (32 random bytes, hex-encoded) and saves it with 0600
 // permissions. It returns the token string.
 func EnsureToken(configDir string) (string, error) {
-	tokenPath := filepath.Join(configDir, tokenFile)
-
-	// If token file already exists, read and return it.
-	data, err := os.ReadFile(tokenPath)
+	token, err := ReadToken(configDir)
 	if err == nil {
-		return strings.TrimSpace(string(data)), nil
+		return token, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
+
+	tokenPath := filepath.Join(configDir, tokenFile)
 
 	// Generate a new token: 32 random bytes -> 64-char hex string.
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
-	token := hex.EncodeToString(raw)
+	token = hex.EncodeToString(raw)
 
 	if err := userctx.WriteFileOwned(tokenPath, []byte(token), 0600); err != nil {
 		return "", err
@@ -60,7 +76,7 @@ func Middleware(validToken string) func(http.Handler) http.Handler {
 				return
 			}
 			token := authHeader[len(prefix):]
-			if token != validToken {
+			if validToken == "" || subtle.ConstantTimeCompare([]byte(token), []byte(validToken)) != 1 {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}

@@ -265,6 +265,101 @@ func TestParseNetworkResourceHostOnlyMatchesAnyPort(t *testing.T) {
 	}
 }
 
+func TestOrderedRulesAndNoTaintYAML(t *testing.T) {
+	enabled := true
+	disabled := false
+	past := time.Now().Add(-time.Hour)
+
+	rules := []Rule{
+		{ID: "r-order2", Decision: "allow", NoTaint: true, Order: 2, Enabled: &enabled},
+		{ID: "r-disabled", Decision: "deny", Order: 10, Enabled: &disabled},
+		{ID: "r-expired", Decision: "deny", Order: 10, Expires: &past},
+		{ID: "r-unset1", Decision: "deny", Order: 0},
+		{ID: "r-order1", Decision: "deny", Order: 1},
+		{ID: "r-unset2", Decision: "allow", Order: 0},
+	}
+
+	ordered := OrderedRules(rules)
+	if len(ordered) != 4 {
+		t.Fatalf("expected 4 active rules, got %d", len(ordered))
+	}
+	wantIDs := []string{"r-unset1", "r-unset2", "r-order1", "r-order2"}
+	for i, want := range wantIDs {
+		if ordered[i].ID != want {
+			t.Errorf("ordered[%d].ID = %q, want %q", i, ordered[i].ID, want)
+		}
+	}
+
+	data, err := yaml.Marshal(&ordered[3])
+	if err != nil {
+		t.Fatalf("yaml.Marshal() error: %v", err)
+	}
+	if !containsString(string(data), "no_taint: true") {
+		t.Fatalf("expected no_taint in YAML output, got:\n%s", string(data))
+	}
+	var decoded Rule
+	if err := yaml.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("yaml.Unmarshal() error: %v", err)
+	}
+	if !decoded.NoTaint {
+		t.Fatal("expected NoTaint=true after YAML round-trip")
+	}
+}
+
+func TestOrderedRulesTreatsNegativeOrderAsUnset(t *testing.T) {
+	rules := []Rule{
+		{ID: "pos", Decision: "allow", Order: 1},
+		{ID: "neg", Decision: "deny", Order: -5},
+		{ID: "zero", Decision: "deny", Order: 0},
+	}
+
+	ordered := OrderedRules(rules)
+	if len(ordered) != 3 {
+		t.Fatalf("expected 3 rules, got %d", len(ordered))
+	}
+	if ordered[2].ID != "pos" {
+		t.Fatalf("expected positive order rule last, got order %v", ordered)
+	}
+}
+
+func TestMatchesNetworkResourceWildcardsIPsAndRejectsPortZero(t *testing.T) {
+	tests := []struct {
+		pattern string
+		value   string
+		want    bool
+	}{
+		{"**", "10.0.0.5:443", true},
+		{"**:443", "10.0.0.5:443", true},
+		{"**:443", "10.0.0.5:80", false},
+		{"10.0.0.*", "10.0.0.5:443", true},
+		{"10.0.0.*", "10.0.1.5:443", false},
+		{"10.0.0.*:443", "10.0.0.5:443", true},
+		{"10.0.0.*:443", "10.0.0.5:80", false},
+		{"API.Example.COM.:*", "api.example.com:443", true},
+		{"*:*", "10.0.0.5:443", true},
+		{"[2001:0db8::1]:*", "[2001:db8::1]:443", true},
+		{"[2001:0db8::1]:443", "[2001:db8::1]:443", true},
+		{"[2001:0db8::1]:80", "[2001:db8::1]:443", false},
+		{"google.com:0", "google.com:443", false},
+		{"google.com:0", "google.com:0", false},
+		{"[2001:db8::1]:0", "[2001:db8::1]:443", false},
+		{"", "", false},
+	}
+
+	for _, tt := range tests {
+		if got := MatchesNetworkResource(tt.pattern, tt.value); got != tt.want {
+			t.Errorf("MatchesNetworkResource(%q, %q) = %v, want %v", tt.pattern, tt.value, got, tt.want)
+		}
+	}
+
+	if _, _, ok := ParseNetworkResource("google.com:0"); ok {
+		t.Fatal("expected ParseNetworkResource to reject explicit :0")
+	}
+	if host, port, ok := ParseNetworkResource("API.Example.COM.:*"); !ok || host != "api.example.com" || port != 0 {
+		t.Fatalf("ParseNetworkResource(host:*) = (%q, %d, %v), want (api.example.com, 0, true)", host, port, ok)
+	}
+}
+
 func containsString(s, substr string) bool {
 	return len(s) >= len(substr) && (s == substr || len(substr) == 0 ||
 		func() bool {

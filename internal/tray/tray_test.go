@@ -1,7 +1,10 @@
 package tray
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/victortrac/narc/internal/events"
 )
@@ -91,7 +94,9 @@ func TestTruncatePath(t *testing.T) {
 		want string
 	}{
 		{"short path unchanged", "/etc/shadow", "/home/user", "/etc/shadow"},
+		{"home dir exact replaced with tilde", "/home/user", "/home/user", "~"},
 		{"home dir replaced with tilde", "/home/user/.ssh/id_ed25519", "/home/user", "~/.ssh/id_ed25519"},
+		{"sibling home prefix not replaced", "/home/user2/.ssh/id_ed25519", "/home/user", "/home/user2/.ssh/id_ed25519"},
 		{"long path truncated", "/opt/data/very/deeply/nested/directory/structure/credentials.json", "", "…/structure/credentials.json"},
 		{"long home path replaced and truncated", "/home/user/very/deeply/nested/directory/structure/credentials.json", "/home/user", "…/structure/credentials.json"},
 	}
@@ -142,5 +147,34 @@ func TestTrayIconState(t *testing.T) {
 				t.Fatalf("currentTrayIconState(%v, %v) = %v, want %v", tt.hasUnackedDenies, tt.paused, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRunUpdateLoopHandlesClosedChangeChannelWithoutSpinning(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch := make(chan struct{})
+	close(ch)
+
+	var calls atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		runUpdateLoop(ctx, ch, func() {
+			calls.Add(1)
+		})
+		close(done)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("runUpdateLoop did not exit after context cancellation")
+	}
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("update calls = %d, want 1 (closed channel must not spin)", got)
 	}
 }

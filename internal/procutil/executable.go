@@ -14,6 +14,21 @@ func ResolveExecutable(pid uint32, comm string) string {
 	return resolveExecutable(pid, comm, readExecutablePath, exec.LookPath)
 }
 
+// ResolveExecutableStrict returns the executable path resolved exclusively from
+// /proc/<pid>/exe without falling back to PATH lookup via comm. It should be
+// used for security-sensitive policy and taint-exemption checks where comm can
+// be spoofed by the target process.
+func ResolveExecutableStrict(pid uint32) string {
+	return resolveExecutableStrict(pid, readExecutablePath)
+}
+
+func resolveExecutableStrict(pid uint32, readPath func(uint32) string) string {
+	if readPath == nil {
+		return ""
+	}
+	return strings.TrimSpace(readPath(pid))
+}
+
 func resolveExecutable(pid uint32, comm string, readPath func(uint32) string, lookPath func(string) (string, error)) string {
 	if readPath != nil {
 		if path := strings.TrimSpace(readPath(pid)); path != "" {

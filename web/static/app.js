@@ -46,13 +46,16 @@
   var backendState = 'connecting';
   var unauthorizedMessage = 'NARC rejected this browser session. Open the UI with the current #token=... URL from `narc start` or run `./narc ui`.';
   var MAX_LIVE_ROWS = 200;
+  var MAX_STORED_EVENTS = 2000;
   var PENDING_DELETE_MS = 5000;
   var PENDING_DELETE_FADE_MS = 400;
   var CONSOLE_MODES = ['workspace', 'monitoring'];
-  var WORKSPACE_MODES = ['policies', 'audit'];
+  var WORKSPACE_MODES = ['policies', 'audit', 'taint'];
   var RULES_VIEWS = ['watchlist', 'raw'];
   var flashTimer = null;
   var watchlistJumpTimer = null;
+  var liveUpdateFrame = 0;
+  var wsHasConnectedOnce = false;
 
   var state = {
     consoleMode: 'workspace',
@@ -61,10 +64,17 @@
     selectedEventId: '',
     allEvents: [],
     mutedAlerts: [],
+    taint: {
+      boot_id: '',
+      live_processes: {},
+      derived_files: {},
+      historical_processes: []
+    },
     watchlist: { files: [], network: [], executables: [] },
     watchlistText: '',
     watchlistDraft: '',
     watchlistDirty: false,
+    collapsedSections: {},
     expandedEntries: {},
     editingRule: null,
     addingEntry: null,
@@ -85,10 +95,26 @@
     return Object.assign({ 'Content-Type': 'application/json' }, authHeaders());
   }
 
-  var _escEl = document.createElement('span');
   function esc(s) {
-    _escEl.textContent = String(s || '');
-    return _escEl.innerHTML;
+    if (s === null || s === undefined) return '';
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function escAttr(s) {
+    return esc(s);
+  }
+
+  function cssEscape(value) {
+    var str = (value === null || value === undefined) ? '' : String(value);
+    if (window.CSS && typeof window.CSS.escape === 'function') {
+      return window.CSS.escape(str);
+    }
+    return str.replace(/([^\w-])/g, '\\$1');
   }
 
   function modeFromHash(hash) {
@@ -159,6 +185,14 @@
     setWSStatus(backendState);
   }
 
+  function HttpError(status, message) {
+    this.name = 'HttpError';
+    this.status = status;
+    this.message = message || ('HTTP ' + status);
+  }
+  HttpError.prototype = Object.create(Error.prototype);
+  HttpError.prototype.constructor = HttpError;
+
   function handleResponseState(response) {
     if (response && response.status === 401) {
       setBackendState('unauthorized');
@@ -168,10 +202,36 @@
     return true;
   }
 
-  function handleRequestFailure() {
+  function ensureOkResponse(response, fallbackMessage) {
+    if (!handleResponseState(response)) {
+      return Promise.reject(new HttpError(401, 'Unauthorized. Reopen NARC with the current token.'));
+    }
+    if (response.ok) return Promise.resolve(response);
+    return response.text()
+      .catch(function () { return ''; })
+      .then(function (text) {
+        var msg = String(text || '').trim() || fallbackMessage || ('Request failed (HTTP ' + response.status + ')');
+        throw new HttpError(response.status, msg);
+      });
+  }
+
+  function handleRequestFailure(err) {
+    if (err && err.name === 'HttpError') {
+      return;
+    }
     if (backendState !== 'unauthorized') {
       setBackendState('offline');
     }
+  }
+
+  function errorMessageForUser(err, fallback) {
+    if (backendState === 'unauthorized' || (err && err.status === 401)) {
+      return 'Unauthorized. Reopen NARC with the current token.';
+    }
+    if (err && err.name === 'HttpError' && err.message) {
+      return err.message;
+    }
+    return fallback;
   }
 
   function setWorkspaceFlash(message, tone) {
@@ -231,6 +291,8 @@
 
     document.getElementById('view-policies').hidden = mode !== 'policies';
     document.getElementById('view-audit').hidden = mode !== 'audit';
+    var viewTaint = document.getElementById('view-taint');
+    if (viewTaint) viewTaint.hidden = mode !== 'taint';
     if (updateHash !== false && window.location.hash !== '#' + mode) {
       window.location.hash = '#' + mode;
       return;
@@ -238,6 +300,7 @@
 
     renderPoliciesWorkspace();
     renderAuditTable();
+    renderTaintView();
   }
 
   document.querySelectorAll('.console-mode-tab').forEach(function (tab) {
@@ -368,7 +431,10 @@
   function decisionLabel(decision) {
     if (decision === 1 || decision === '1') return 'allow';
     if (decision === 2 || decision === '2') return 'deny';
-    return String(decision || '').toLowerCase();
+    var lower = String(decision || '').toLowerCase();
+    if (lower === 'allowed') return 'allow';
+    if (lower === 'denied') return 'deny';
+    return lower;
   }
 
   function decisionClass(decision) {
@@ -380,9 +446,114 @@
 
   // ── Watchlist rule matching for events ──
 
+  function splitHostPort(value) {
+    var text = String(value || '').trim();
+    if (!text) return { host: '', port: '' };
+    if (text.charAt(0) === '[') {
+      var endBracket = text.indexOf(']');
+      if (endBracket !== -1) {
+        var hostPart = text.slice(1, endBracket);
+        var rest = text.slice(endBracket + 1);
+        if (rest.charAt(0) === ':') return { host: hostPart, port: rest.slice(1) };
+        return { host: hostPart, port: '' };
+      }
+    }
+    var lastColon = text.lastIndexOf(':');
+    if (lastColon !== -1 && text.indexOf(':') === lastColon) {
+      return { host: text.slice(0, lastColon), port: text.slice(lastColon + 1) };
+    }
+    return { host: text, port: '' };
+  }
+
+  function globToRegExp(pattern) {
+    var p = String(pattern || '');
+    var regex = '^';
+    var i = 0;
+
+    if (p === '~') {
+      return new RegExp('^(?:/home/[^/]+|/root)$');
+    }
+    if (p.indexOf('~/') === 0) {
+      regex += '(?:/home/[^/]+|/root)/';
+      i = 2;
+    }
+
+    while (i < p.length) {
+      var ch = p.charAt(i);
+      if (ch === '*') {
+        if (p.charAt(i + 1) === '*') {
+          if (p.charAt(i + 2) === '/') {
+            regex += '(?:.*/)?';
+            i += 3;
+            continue;
+          }
+          regex += '.*';
+          i += 2;
+          continue;
+        }
+        regex += '[^/]*';
+        i += 1;
+        continue;
+      }
+      if (ch === '/') {
+        if (p.slice(i, i + 4) === '/**/') {
+          regex += '/(?:.*/)?';
+          i += 4;
+          continue;
+        }
+        if (i + 3 === p.length && p.slice(i) === '/**') {
+          regex += '(?:/.*)?';
+          i += 3;
+          continue;
+        }
+        regex += '/';
+        i += 1;
+        continue;
+      }
+      if (ch === '?') {
+        regex += '[^/]';
+        i += 1;
+        continue;
+      }
+      if ('\\^$.|+()[]{}'.indexOf(ch) !== -1) {
+        regex += '\\' + ch;
+      } else {
+        regex += ch;
+      }
+      i += 1;
+    }
+
+    regex += '$';
+    try {
+      return new RegExp(regex);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function matchesWatchPattern(pattern, value) {
+    var p = String(pattern || '').trim();
+    var v = String(value || '').trim();
+    if (!p || !v) return false;
+    if (p === '*' || p === v) return true;
+
+    // Port-less network host matching (e.g. github.com matches github.com:443)
+    if (p.indexOf('/') === -1 && v.indexOf('/') === -1) {
+      var pNet = splitHostPort(p);
+      var vNet = splitHostPort(v);
+      if (!pNet.port && vNet.port) {
+        var hostRe = globToRegExp(pNet.host);
+        if (hostRe && hostRe.test(vNet.host)) return true;
+      }
+    }
+
+    var re = globToRegExp(p);
+    return !!(re && re.test(v));
+  }
+
   function preferredDecisionForEvent(event) {
     var action = String((event && event.review_action) || '').toLowerCase();
-    if (action === 'allow_future') return 'allow';
+    if (action === 'allow_future' || action === 'allow_trust') return 'allow';
     if (action === 'deny_future') return 'deny';
 
     var decision = decisionLabel(event && event.decision);
@@ -418,11 +589,11 @@
         // For executable section, entry key should match the executable
         var keyMatches = false;
         if (sec.matchField === 'path' && sec.ruleField === 'executable') {
-          keyMatches = entryKey === res.value;
+          keyMatches = matchesWatchPattern(entryKey, res.value);
         } else if (sec.matchField === 'destination') {
-          keyMatches = entryKey === res.value;
+          keyMatches = matchesWatchPattern(entryKey, res.value);
         } else if (sec.ruleField === 'resource') {
-          keyMatches = entryKey === exe;
+          keyMatches = matchesWatchPattern(entryKey, exe);
         }
 
         if (!keyMatches) continue;
@@ -441,13 +612,14 @@
           var rule = rules[r];
           if (!rule.enabled && rule.enabled !== undefined && rule.enabled !== null) continue;
           if (rule.expires && new Date(rule.expires).getTime() < Date.now()) continue;
+          if (sec.ruleField === 'resource' && rule.type && rule.type !== res.type) continue;
 
           // Check rule target matches
           var targetMatches = false;
           if (sec.ruleField === 'executable') {
-            targetMatches = !rule.executable || rule.executable === '*' || rule.executable === exe;
+            targetMatches = !rule.executable || matchesWatchPattern(rule.executable, exe);
           } else {
-            targetMatches = !rule.resource || rule.resource === '*' || rule.resource === res.value;
+            targetMatches = !rule.resource || matchesWatchPattern(rule.resource, res.value);
           }
 
           if (targetMatches) {
@@ -474,14 +646,12 @@
       if (filtered.length) candidates = filtered;
     }
 
+    // Later rules override earlier ones when both match
     candidates.sort(function (a, b) {
       var orderA = (a.rule && a.rule.order) || 0;
       var orderB = (b.rule && b.rule.order) || 0;
-      if (!orderA && !orderB) return a.sortIndex - b.sortIndex;
-      if (!orderA) return 1;
-      if (!orderB) return -1;
-      if (orderA !== orderB) return orderA - orderB;
-      return a.sortIndex - b.sortIndex;
+      if (orderA !== orderB) return orderB - orderA;
+      return b.sortIndex - a.sortIndex;
     });
 
     return candidates[0];
@@ -492,12 +662,21 @@
     return target && target.rule ? target.rule : null;
   }
 
+  function mutedAlertResource(rule) {
+    if (!rule) return { type: '', value: '' };
+    var type = rule.resource_type || (rule.resource && rule.resource.type) || '';
+    var value = rule.resource_value || (rule.resource && rule.resource.value) || '';
+    return { type: String(type), value: String(value) };
+  }
+
   function mutedAlertForEvent(event) {
     var key = eventKey(event);
     for (var i = 0; i < state.mutedAlerts.length; i++) {
       var rule = state.mutedAlerts[i];
-      if (!rule || !rule.resource) continue;
-      var ruleKey = String(rule.executable || '') + '|' + rule.resource.type + '|' + rule.resource.value;
+      if (!rule) continue;
+      var res = mutedAlertResource(rule);
+      if (!res.type && !res.value) continue;
+      var ruleKey = String(rule.executable || '') + '|' + res.type + '|' + res.value;
       if (ruleKey === key) return rule;
     }
     return null;
@@ -523,6 +702,9 @@
       }
     }
     state.allEvents.unshift(event);
+    if (state.allEvents.length > MAX_STORED_EVENTS) {
+      state.allEvents.length = MAX_STORED_EVENTS;
+    }
   }
 
   function markReviewedEvent(eventId, action) {
@@ -537,6 +719,7 @@
     // If the event was explicitly reviewed, show the review action result.
     var reviewAction = String((event && event.review_action) || '').toLowerCase();
     if (reviewAction === 'allow_future') return { kind: 'allow', label: 'Will Allow' };
+    if (reviewAction === 'allow_trust') return { kind: 'allow', label: 'Will Allow (Trusted)' };
     if (reviewAction === 'deny_future') return { kind: 'deny', label: 'Will Deny' };
     if (reviewAction === 'ack_silence' || reviewAction === 'silenced_exact_match') return { kind: 'muted', label: 'Muted' };
     if (reviewAction === 'ack') return { kind: 'ack', label: 'Acknowledged' };
@@ -553,7 +736,7 @@
       var matchedRule = findMatchingRuleForEvent(event);
       if (matchedRule) {
         var d = String(matchedRule.decision || '').toLowerCase();
-        if (d === 'allow') return { kind: 'allow', label: 'Will Allow', rule: matchedRule };
+        if (d === 'allow') return { kind: 'allow', label: matchedRule.no_taint ? 'Will Allow (Trusted)' : 'Will Allow', rule: matchedRule };
         if (d === 'deny') return { kind: 'deny', label: 'Will Deny', rule: matchedRule };
       }
     }
@@ -579,40 +762,40 @@
 
     if (event.needs_review && decisionLabel(event.decision) === 'deny') {
       if (!stateValue || stateValue.kind !== 'allow') {
-        actions.push(renderPillButton('Allow Future', 'allow', 'window.allowEventPolicy(\'' + esc(id) + '\')'));
+        actions.push(renderPillButton('Allow Future', 'allow', 'allow-event', id));
       }
       if (!stateValue || stateValue.kind !== 'deny') {
-        actions.push(renderPillButton('Deny Future', 'deny', 'window.denyEventPolicy(\'' + esc(id) + '\')'));
+        actions.push(renderPillButton('Deny Future', 'deny', 'deny-event', id));
       }
-      actions.push(renderPillButton('Ack', 'neutral', 'window.ackEvent(\'' + esc(id) + '\')'));
-      actions.push(renderPillButton('Mute Alert', 'mute', 'window.muteEventAlert(\'' + esc(id) + '\')'));
+      actions.push(renderPillButton('Ack', 'neutral', 'ack-event', id));
+      actions.push(renderPillButton('Mute Alert', 'mute', 'mute-event', id));
       return actions.join('');
     }
 
     if (stateValue && stateValue.kind === 'muted') {
       actions.push(renderFutureStateBadge(event));
       if (stateValue.mutedRule && stateValue.mutedRule.id) {
-        actions.push(renderPillButton('Unsilence', 'neutral', 'window.unsilenceMutedAlert(\'' + esc(stateValue.mutedRule.id) + '\')'));
+        actions.push(renderPillButton('Unsilence', 'neutral', 'unsilence-muted', stateValue.mutedRule.id));
       }
       return actions.join('');
     }
 
     if (stateValue && stateValue.kind === 'allow') {
       actions.push(renderFutureStateBadge(event));
-      actions.push(renderPillButton('Deny Future', 'deny', 'window.denyEventPolicy(\'' + esc(id) + '\')'));
+      actions.push(renderPillButton('Deny Future', 'deny', 'deny-event', id));
       return actions.join('');
     }
 
     if (stateValue && stateValue.kind === 'deny') {
       actions.push(renderFutureStateBadge(event));
-      actions.push(renderPillButton('Allow Future', 'allow', 'window.allowEventPolicy(\'' + esc(id) + '\')'));
+      actions.push(renderPillButton('Allow Future', 'allow', 'allow-event', id));
       return actions.join('');
     }
 
     if (stateValue && stateValue.kind === 'ack') {
       actions.push(renderFutureStateBadge(event));
-      actions.push(renderPillButton('Allow Future', 'allow', 'window.allowEventPolicy(\'' + esc(id) + '\')'));
-      actions.push(renderPillButton('Deny Future', 'deny', 'window.denyEventPolicy(\'' + esc(id) + '\')'));
+      actions.push(renderPillButton('Allow Future', 'allow', 'allow-event', id));
+      actions.push(renderPillButton('Deny Future', 'deny', 'deny-event', id));
       return actions.join('');
     }
 
@@ -621,23 +804,23 @@
     var isAllowed = cd === 'allow' || cd === 'allowed';
     var isDenied = cd === 'deny' || cd === 'denied';
     if (!isAllowed) {
-      actions.push(renderPillButton('Allow Future', 'allow', 'window.allowEventPolicy(\'' + esc(id) + '\')'));
+      actions.push(renderPillButton('Allow Future', 'allow', 'allow-event', id));
     }
     if (!isDenied) {
-      actions.push(renderPillButton('Deny Future', 'deny', 'window.denyEventPolicy(\'' + esc(id) + '\')'));
+      actions.push(renderPillButton('Deny Future', 'deny', 'deny-event', id));
     }
     return actions.join('');
   }
 
-  function renderPillButton(label, tone, command) {
-    return '<button type="button" class="event-action-pill event-action-pill-' + tone + '" onclick="event.stopPropagation(); ' + command + '">' + esc(label) + '</button>';
+  function renderPillButton(label, tone, action, targetId) {
+    return '<button type="button" class="event-action-pill event-action-pill-' + escAttr(tone) + '" data-action="' + escAttr(action) + '" data-id="' + escAttr(targetId || '') + '">' + esc(label) + '</button>';
   }
 
   function renderMatchingWatchTargetButton(event) {
     var target = findMatchingWatchTargetForEvent(event);
     if (!target || !target.entryId) return '';
     var label = target.ruleId ? 'Show Matching Rule in Watchlist' : 'Show Matching Watch in Watchlist';
-    return '<button type="button" class="btn btn-secondary focus-jump-action" onclick="event.stopPropagation(); window.jumpToMatchingRuleForSelectedEvent()">' + esc(label) + '</button>';
+    return '<button type="button" class="btn btn-secondary focus-jump-action" data-action="jump-matching-rule">' + esc(label) + '</button>';
   }
 
   function clearWatchlistJumpHighlight() {
@@ -667,9 +850,9 @@
 
     clearWatchlistJumpHighlight();
 
-    var selector = '.wl-entry-row[data-entry-id="' + esc(target.entryId) + '"]';
+    var selector = '.wl-entry-row[data-entry-id="' + cssEscape(target.entryId) + '"]';
     if (target.ruleId) {
-      selector = '.wl-rule-card[data-rule-id="' + esc(target.ruleId) + '"]';
+      selector = '.wl-rule-card[data-rule-id="' + cssEscape(target.ruleId) + '"]';
     }
 
     var el = document.querySelector(selector);
@@ -736,11 +919,11 @@
       if (event.needs_review && decisionLabel(event.decision) === 'deny') rowClass += ' review';
 
       return (
-        '<div class="' + rowClass + '" onclick="window.selectLiveEvent(\'' + esc(event.id || '') + '\')">' +
+        '<div class="' + rowClass + '" data-action="select-live-event" data-event-id="' + escAttr(event.id || '') + '">' +
           '<span>' + esc(event.timestamp ? new Date(event.timestamp).toLocaleTimeString() : '') + '</span>' +
           '<span class="decision ' + decisionClass(event.decision) + '">' + esc(String(event.decision || 'pending').toUpperCase()) + '</span>' +
-          '<span class="log-text" title="' + esc(displayEventSummary(event)) + '">' + esc(displayEventSummary(event)) + '</span>' +
-          '<span class="log-taint" title="' + esc(taint) + '">' + esc(taint) + '</span>' +
+          '<span class="log-text" title="' + escAttr(displayEventSummary(event)) + '">' + esc(displayEventSummary(event)) + '</span>' +
+          '<span class="log-taint" title="' + escAttr(taint) + '">' + esc(taint) + '</span>' +
           '<span class="event-actions">' + renderLiveRowActions(event) + '</span>' +
         '</div>'
       );
@@ -775,9 +958,17 @@
     var watchTargetControl = renderMatchingWatchTargetButton(event);
     var matchingRule = findMatchingRuleForEvent(event);
     var pid = displayEventPid(event);
+    var res = eventResource(event);
+    var liveTaintProc = (pid && state.taint && state.taint.live_processes) ? state.taint.live_processes[String(pid)] : null;
     var focusActions = [];
     var tags = Array.isArray(event.provider_tags) && event.provider_tags.length ? event.provider_tags.join(', ') : 'tainted';
     if (controls) focusActions.push(controls);
+    if (res.type === 'file' && event.id) {
+      focusActions.push('<button type="button" class="btn btn-primary btn-sm focus-trust-action" data-action="trust-event" data-event-id="' + escAttr(event.id) + '">Allow &amp; Trust (No Taint)</button>');
+    }
+    if (liveTaintProc) {
+      focusActions.push('<button type="button" class="btn btn-secondary btn-sm focus-taint-action" data-action="untaint-process" data-taint-pid="' + escAttr(pid) + '">Untaint PID ' + esc(pid) + '</button>');
+    }
     if (watchTargetControl) focusActions.push(watchTargetControl);
     panel.innerHTML =
       '<div class="focus-summary">' +
@@ -816,25 +1007,167 @@
       '</div>';
   }
 
-  function renderTaintContext() {
-    var panel = document.getElementById('taint-context-panel');
-    var content = document.getElementById('taint-context-content');
-    var event = selectedEvent();
-    if (!event || !event.tainted) {
-      panel.hidden = true;
-      content.className = 'empty-state';
-      content.textContent = 'Select a tainted event to see inherited context.';
-      return;
+  function formatTaintTimestamp(ts) {
+    if (!ts) return '';
+    var d = new Date(ts);
+    if (isNaN(d.getTime())) return String(ts);
+    return d.toLocaleTimeString();
+  }
+
+  function formatTaintTags(tags) {
+    return Array.isArray(tags) && tags.length ? tags.join(', ') : '-';
+  }
+
+  function updateTaintBadge() {
+    var badge = document.getElementById('taint-live-badge');
+    if (!badge) return;
+    var liveCount = Object.keys((state.taint && state.taint.live_processes) || {}).length;
+    var derivedCount = Object.keys((state.taint && state.taint.derived_files) || {}).length;
+    var totalLive = liveCount + derivedCount;
+    badge.textContent = String(totalLive);
+    badge.hidden = totalLive === 0;
+  }
+
+  function renderTaintView() {
+    var summaryEl = document.getElementById('taint-summary-counts');
+    var clearBtn = document.getElementById('btn-clear-all-taints');
+    var procCountEl = document.getElementById('taint-processes-count');
+    var procTable = document.getElementById('taint-processes-table');
+    var procTbody = document.getElementById('taint-processes-tbody');
+    var procEmpty = document.getElementById('taint-processes-empty');
+    var filesCountEl = document.getElementById('taint-files-count');
+    var filesTable = document.getElementById('taint-files-table');
+    var filesTbody = document.getElementById('taint-files-tbody');
+    var filesEmpty = document.getElementById('taint-files-empty');
+    var historyCountEl = document.getElementById('taint-history-count');
+    var historyTable = document.getElementById('taint-history-table');
+    var historyTbody = document.getElementById('taint-history-tbody');
+    var historyEmpty = document.getElementById('taint-history-empty');
+
+    if (!procTbody || !filesTbody || !historyTbody) return;
+
+    var liveMap = (state.taint && state.taint.live_processes) || {};
+    var liveKeys = Object.keys(liveMap);
+    var liveProcs = liveKeys.map(function (k) {
+      var p = liveMap[k] || {};
+      return Object.assign({ _key: k }, p);
+    });
+    liveProcs.sort(function (a, b) {
+      var ta = Date.parse(a.last_updated_at || a.first_seen_at || '') || 0;
+      var tb = Date.parse(b.last_updated_at || b.first_seen_at || '') || 0;
+      if (ta !== tb) return tb - ta;
+      return Number(b.pid || b._key || 0) - Number(a.pid || a._key || 0);
+    });
+
+    var derivedMap = (state.taint && state.taint.derived_files) || {};
+    var derivedKeys = Object.keys(derivedMap);
+    var derivedFiles = derivedKeys.map(function (k) {
+      var f = derivedMap[k] || {};
+      return Object.assign({ _key: k }, f);
+    });
+    derivedFiles.sort(function (a, b) {
+      var ta = Date.parse(a.created_at || '') || 0;
+      var tb = Date.parse(b.created_at || '') || 0;
+      if (ta !== tb) return tb - ta;
+      return String(a.path || a._key || '').localeCompare(String(b.path || b._key || ''));
+    });
+
+    var history = Array.isArray(state.taint && state.taint.historical_processes) ? state.taint.historical_processes.slice().reverse() : [];
+
+    if (summaryEl) {
+      summaryEl.innerHTML =
+        '<span class="meta-chip">Live Processes: ' + esc(liveProcs.length) + '</span>' +
+        '<span class="meta-chip">Derived Files: ' + esc(derivedFiles.length) + '</span>' +
+        '<span class="meta-chip">History: ' + esc(history.length) + '</span>';
+    }
+    if (clearBtn) {
+      clearBtn.disabled = liveProcs.length === 0 && derivedFiles.length === 0;
     }
 
-    panel.hidden = false;
-    var tags = Array.isArray(event.provider_tags) && event.provider_tags.length ? event.provider_tags.join(', ') : 'tainted';
-    content.className = '';
-    content.innerHTML =
-      '<div class="focus-summary">' +
-        '<div><strong>Reason</strong><p class="panel-copy">' + esc(event.taint_reason || 'Inherited sensitive context') + '</p></div>' +
-        '<div><strong>Tags</strong><p class="panel-copy">' + esc(tags) + '</p></div>' +
-      '</div>';
+    if (procCountEl) procCountEl.textContent = String(liveProcs.length);
+    if (!liveProcs.length) {
+      if (procTable) procTable.hidden = true;
+      if (procEmpty) procEmpty.hidden = false;
+      procTbody.innerHTML = '';
+    } else {
+      if (procTable) procTable.hidden = false;
+      if (procEmpty) procEmpty.hidden = true;
+      procTbody.innerHTML = liveProcs.map(function (proc) {
+        var pidVal = proc.pid !== undefined && proc.pid !== null ? proc.pid : proc._key;
+        var procLabel = (proc.executable || 'unknown') + ' (PID: ' + String(pidVal) + ')';
+        var actor = formatActor(proc) || '-';
+        var tags = formatTaintTags(proc.provider_tags);
+        var reason = proc.taint_reason || '-';
+        var since = formatTaintTimestamp(proc.first_seen_at || proc.last_updated_at);
+        return (
+          '<tr>' +
+            '<td class="col-exe mono" title="' + escAttr(procLabel) + '">' + esc(procLabel) + '</td>' +
+            '<td class="col-user">' + esc(actor) + '</td>' +
+            '<td>' + esc(tags) + '</td>' +
+            '<td title="' + escAttr(reason) + '">' + esc(reason) + '</td>' +
+            '<td class="col-time">' + esc(since) + '</td>' +
+            '<td class="col-actions"><button type="button" class="btn btn-secondary btn-sm" data-action="untaint-process" data-taint-pid="' + escAttr(pidVal) + '">Untaint</button></td>' +
+          '</tr>'
+        );
+      }).join('');
+    }
+
+    if (filesCountEl) filesCountEl.textContent = String(derivedFiles.length);
+    if (!derivedFiles.length) {
+      if (filesTable) filesTable.hidden = true;
+      if (filesEmpty) filesEmpty.hidden = false;
+      filesTbody.innerHTML = '';
+    } else {
+      if (filesTable) filesTable.hidden = false;
+      if (filesEmpty) filesEmpty.hidden = true;
+      filesTbody.innerHTML = derivedFiles.map(function (file) {
+        var filePath = file.path || file._key || '';
+        var actor = formatActor({
+          uid: file.created_by_uid,
+          username: file.created_by_username,
+          user_kind: file.created_by_user_kind
+        });
+        var createdBy = file.created_by_pid ? ('PID ' + String(file.created_by_pid) + (actor ? ' · ' + actor : '')) : (actor || '-');
+        var tags = formatTaintTags(file.provider_tags);
+        var reason = file.taint_reason || '-';
+        return (
+          '<tr>' +
+            '<td class="col-resource mono" title="' + escAttr(filePath) + '">' + esc(filePath) + '</td>' +
+            '<td class="col-user" title="' + escAttr(createdBy) + '">' + esc(createdBy) + '</td>' +
+            '<td>' + esc(tags) + '</td>' +
+            '<td title="' + escAttr(reason) + '">' + esc(reason) + '</td>' +
+            '<td class="col-actions"><button type="button" class="btn btn-secondary btn-sm" data-action="remove-derived-file" data-file-path="' + escAttr(filePath) + '">Remove</button></td>' +
+          '</tr>'
+        );
+      }).join('');
+    }
+
+    if (historyCountEl) historyCountEl.textContent = String(history.length);
+    if (!history.length) {
+      if (historyTable) historyTable.hidden = true;
+      if (historyEmpty) historyEmpty.hidden = false;
+      historyTbody.innerHTML = '';
+    } else {
+      if (historyTable) historyTable.hidden = false;
+      if (historyEmpty) historyEmpty.hidden = true;
+      historyTbody.innerHTML = history.map(function (proc) {
+        var pidVal = proc.pid !== undefined && proc.pid !== null ? proc.pid : '';
+        var procLabel = (proc.executable || 'unknown') + (pidVal !== '' ? (' (PID: ' + String(pidVal) + ')') : '');
+        var actor = formatActor(proc) || '-';
+        var tags = formatTaintTags(proc.provider_tags);
+        var reason = proc.taint_reason || '-';
+        return (
+          '<tr>' +
+            '<td class="col-exe mono" title="' + escAttr(procLabel) + '">' + esc(procLabel) + '</td>' +
+            '<td class="col-user">' + esc(actor) + '</td>' +
+            '<td>' + esc(tags) + '</td>' +
+            '<td title="' + escAttr(reason) + '">' + esc(reason) + '</td>' +
+            '<td class="col-time">' + esc(formatTaintTimestamp(proc.first_seen_at)) + '</td>' +
+            '<td class="col-time">' + esc(formatTaintTimestamp(proc.last_updated_at)) + '</td>' +
+          '</tr>'
+        );
+      }).join('');
+    }
   }
 
   // ── Watchlist Accordion ──
@@ -939,16 +1272,26 @@
   }
 
   function buildRuleRequestBody(section, rule) {
+    var decision = String(rule.decision || 'allow').toLowerCase();
+    var ruleType = section === 'executables' ? (rule.type || 'file') : (section === 'network' ? 'network' : 'file');
     var body = {
-      decision: String(rule.decision || 'allow').toLowerCase(),
-      enabled: rule.enabled !== false
+      decision: decision,
+      enabled: rule.enabled !== false,
+      no_taint: !!(rule.no_taint && ruleType === 'file' && decision === 'allow')
     };
 
     if (section === 'executables') {
       body.resource = rule.resource || '';
-      body.type = rule.type || 'file';
+      body.type = ruleType;
     } else {
       body.executable = rule.executable || '';
+    }
+
+    if (rule.order) {
+      body.order = rule.order;
+    }
+    if (rule.expires) {
+      body.expires = rule.expires;
     }
 
     return body;
@@ -1048,6 +1391,9 @@
     var targetValue = isExeSection ? (existingRule.resource || '') : (existingRule.executable || '');
     var decisionValue = existingRule.decision || 'allow';
     var enabledValue = existingRule.enabled !== false;
+    var ruleTypeValue = isExeSection ? (existingRule.type || 'file') : (section === 'network' ? 'network' : 'file');
+    var noTaintAllowed = ruleTypeValue === 'file' && decisionValue === 'allow';
+    var noTaintValue = !!(existingRule.no_taint && noTaintAllowed);
 
     var html =
       '<div class="wl-rule-editor" id="rule-editor-active">' +
@@ -1061,7 +1407,7 @@
       html +=
           '<div class="wl-rule-editor-field" style="flex: 0 0 100px;">' +
             '<label>Type</label>' +
-            '<select id="rule-editor-type">' +
+            '<select id="rule-editor-type" data-change-action="sync-rule-no-taint">' +
               '<option value="file"' + (existingRule.type === 'file' || !existingRule.type ? ' selected' : '') + '>File</option>' +
               '<option value="network"' + (existingRule.type === 'network' ? ' selected' : '') + '>Network</option>' +
             '</select>' +
@@ -1071,7 +1417,7 @@
     html +=
           '<div class="wl-rule-editor-field" style="flex: 0 0 100px;">' +
             '<label>Decision</label>' +
-            '<select id="rule-editor-decision">' +
+            '<select id="rule-editor-decision" data-change-action="sync-rule-no-taint">' +
               '<option value="allow"' + (decisionValue === 'allow' ? ' selected' : '') + '>Allow</option>' +
               '<option value="deny"' + (decisionValue === 'deny' ? ' selected' : '') + '>Deny</option>' +
             '</select>' +
@@ -1080,10 +1426,14 @@
             '<label>Enabled</label>' +
             '<label class="toggle"><input type="checkbox" id="rule-editor-enabled"' + (enabledValue ? ' checked' : '') + ' /><span class="toggle-slider"></span></label>' +
           '</div>' +
+          '<div class="wl-rule-editor-field wl-rule-editor-no-taint-field" id="rule-editor-no-taint-wrap" style="flex: 0 0 108px;"' + (noTaintAllowed ? '' : ' hidden') + '>' +
+            '<label>Don\'t Taint</label>' +
+            '<label class="toggle"><input type="checkbox" id="rule-editor-no-taint"' + (noTaintValue ? ' checked' : '') + (noTaintAllowed ? '' : ' disabled') + ' /><span class="toggle-slider"></span></label>' +
+          '</div>' +
         '</div>' +
         '<div class="wl-rule-editor-actions">' +
-          '<button type="button" class="btn btn-primary btn-sm" onclick="window.saveRuleEditor()">' + (isEdit ? 'Update' : 'Add Rule') + '</button>' +
-          '<button type="button" class="btn btn-secondary btn-sm" onclick="window.cancelRuleEditor()">Cancel</button>' +
+          '<button type="button" class="btn btn-primary btn-sm" data-action="save-rule-editor">' + (isEdit ? 'Update' : 'Add Rule') + '</button>' +
+          '<button type="button" class="btn btn-secondary btn-sm" data-action="cancel-rule-editor">Cancel</button>' +
         '</div>' +
       '</div>';
 
@@ -1125,6 +1475,10 @@
       html += '<span class="wl-rule-status">' + esc(rule.type) + '</span>';
     }
 
+    if (rule.no_taint) {
+      html += '<span class="wl-rule-status">no-taint</span>';
+    }
+
     if (!isEnabled) {
       html += '<span class="wl-rule-status wl-rule-status-disabled">disabled</span>';
     }
@@ -1132,10 +1486,10 @@
     if (!entryPendingDelete) {
       html += '<div class="wl-rule-actions">';
       if (pendingDelete) {
-        html += '<button type="button" class="wl-rule-action-btn wl-rule-action-btn-undo" onclick="event.stopPropagation(); window.undoDeleteWatchlistRule(\'' + esc(rule.id) + '\')">Undo</button>';
+        html += '<button type="button" class="wl-rule-action-btn wl-rule-action-btn-undo" data-action="undo-delete-rule" data-rule-id="' + escAttr(rule.id) + '">Undo</button>';
       } else {
-        html += '<button type="button" class="wl-rule-action-btn" onclick="event.stopPropagation(); window.editWatchlistRule(\'' + esc(section) + '\', \'' + esc(entryId) + '\', \'' + esc(rule.id) + '\')">Edit</button>';
-        html += '<button type="button" class="wl-rule-action-btn wl-rule-action-btn-delete" onclick="event.stopPropagation(); window.deleteWatchlistRule(\'' + esc(rule.id) + '\')">Del</button>';
+        html += '<button type="button" class="wl-rule-action-btn" data-action="edit-rule" data-section="' + escAttr(section) + '" data-entry-id="' + escAttr(entryId) + '" data-rule-id="' + escAttr(rule.id) + '">Edit</button>';
+        html += '<button type="button" class="wl-rule-action-btn wl-rule-action-btn-delete" data-action="delete-rule" data-rule-id="' + escAttr(rule.id) + '">Del</button>';
       }
       html += '</div>';
     }
@@ -1192,7 +1546,7 @@
     }
 
     if (!entryPendingDelete) {
-      html += '<button type="button" class="wl-add-rule-btn" onclick="event.stopPropagation(); window.addWatchlistRule(\'' + esc(section) + '\', \'' + esc(entryId) + '\')">+ Add Rule</button>';
+      html += '<button type="button" class="wl-add-rule-btn" data-action="add-rule" data-section="' + escAttr(section) + '" data-entry-id="' + escAttr(entryId) + '">+ Add Rule</button>';
     }
     html += '</div>';
     return html;
@@ -1213,19 +1567,19 @@
       }
     }
 
-    var html = '<div class="' + rowClass + '" data-entry-id="' + esc(entryId) + '"';
+    var html = '<div class="' + rowClass + '" data-entry-id="' + escAttr(entryId) + '"';
     if (!pendingDelete) {
-      html += ' onclick="window.toggleWatchlistEntry(\'' + esc(entryId) + '\')"';
+      html += ' data-action="toggle-entry"';
     }
     html += '>';
     html += '<span class="wl-entry-arrow">\u25B6</span>';
-    html += '<span class="wl-entry-path" title="' + esc(entryKey) + '">' + esc(entryKey) + '</span>';
+    html += '<span class="wl-entry-path" title="' + escAttr(entryKey) + '">' + esc(entryKey) + '</span>';
     html += '<div class="wl-rule-badges">' + renderRuleBadges(rules) + '</div>';
 
     if (pendingDelete) {
-      html += '<button type="button" class="wl-entry-delete wl-entry-delete-undo" onclick="event.stopPropagation(); window.undoDeleteWatchlistEntry(\'' + esc(entryId) + '\')" title="Restore entry">Undo</button>';
+      html += '<button type="button" class="wl-entry-delete wl-entry-delete-undo" data-action="undo-delete-entry" data-entry-id="' + escAttr(entryId) + '" title="Restore entry">Undo</button>';
     } else {
-      html += '<button type="button" class="wl-entry-delete" onclick="event.stopPropagation(); window.deleteWatchlistEntry(\'' + esc(section) + '\', \'' + esc(entryId) + '\')" title="Remove entry">&#x2715;</button>';
+      html += '<button type="button" class="wl-entry-delete" data-action="delete-entry" data-section="' + escAttr(section) + '" data-entry-id="' + escAttr(entryId) + '" title="Remove entry">&#x2715;</button>';
     }
 
     html += '</div>';
@@ -1249,7 +1603,7 @@
       var displayEntries = [];
       var pendingEntryIDs = Object.keys(state.pendingDeletes.entries);
       var renderedEntryIDs = {};
-      var isOpen = true; // sections always open by default
+      var isOpen = !state.collapsedSections[section];
 
       for (var i = 0; i < entries.length; i++) {
         var entry = entries[i];
@@ -1279,13 +1633,13 @@
         return a.sortIndex - b.sortIndex;
       });
 
-      html += '<div class="wl-section open" data-section="' + esc(section) + '">';
-      html += '<div class="wl-section-header" data-section="' + esc(section) + '" onclick="window.toggleWatchlistSection(this)">';
+      html += '<div class="wl-section' + (isOpen ? ' open' : '') + '" data-section="' + escAttr(section) + '">';
+      html += '<div class="wl-section-header" data-action="toggle-section" data-section="' + escAttr(section) + '">';
       html += '<span class="wl-section-arrow">\u25B6</span>';
       html += '<span class="wl-section-icon">' + meta.icon + '</span>';
       html += '<span class="wl-section-name">' + esc(meta.label) + '</span>';
       html += '<span class="wl-section-count">' + displayEntries.length + '</span>';
-      html += '<button type="button" class="wl-section-add" onclick="event.stopPropagation(); window.beginAddEntry(\'' + esc(section) + '\')">+ Add</button>';
+      html += '<button type="button" class="wl-section-add" data-action="begin-add-entry" data-section="' + escAttr(section) + '">+ Add</button>';
       html += '</div>';
 
       html += '<div class="wl-section-body">';
@@ -1293,9 +1647,9 @@
       // Show add entry form if active
       if (state.addingEntry === section) {
         html += '<div class="wl-add-entry-form">' +
-          '<input type="text" id="add-entry-input-' + esc(section) + '" placeholder="' + esc(meta.placeholder) + '" />' +
-          '<button type="button" class="btn btn-primary btn-sm" onclick="window.submitAddEntry(\'' + esc(section) + '\')">Add</button>' +
-          '<button type="button" class="btn btn-secondary btn-sm" onclick="window.cancelAddEntry()">Cancel</button>' +
+          '<input type="text" id="add-entry-input-' + escAttr(section) + '" placeholder="' + escAttr(meta.placeholder) + '" />' +
+          '<button type="button" class="btn btn-primary btn-sm" data-action="submit-add-entry" data-section="' + escAttr(section) + '">Add</button>' +
+          '<button type="button" class="btn btn-secondary btn-sm" data-action="cancel-add-entry">Cancel</button>' +
           '</div>';
       }
 
@@ -1324,19 +1678,22 @@
 
   function renderMutedAlerts() {
     var container = document.getElementById('muted-alerts-list');
+    if (!container) return;
     if (!state.mutedAlerts.length) {
       container.innerHTML = '<div class="empty-state">No muted alerts</div>';
       return;
     }
 
     container.innerHTML = state.mutedAlerts.map(function (rule) {
+      var res = mutedAlertResource(rule);
+      var target = res.value ? ((res.type ? res.type + ': ' : '') + res.value) : '';
       return (
         '<div class="muted-alert-item">' +
           '<div class="muted-alert-copy">' +
             '<strong>' + esc(rule.executable || '') + '</strong>' +
-            '<span>' + esc((rule.resource && rule.resource.value) || '') + '</span>' +
+            '<span>' + esc(target) + '</span>' +
           '</div>' +
-          '<button type="button" class="btn btn-secondary" onclick="window.unsilenceMutedAlert(\'' + esc(rule.id || '') + '\')">Unsilence</button>' +
+          '<button type="button" class="btn btn-secondary" data-action="unsilence-muted" data-id="' + escAttr(rule.id || '') + '">Unsilence</button>' +
         '</div>'
       );
     }).join('');
@@ -1363,7 +1720,7 @@
     var decisionFilter = String(document.getElementById('audit-filter-decision').value || '').toLowerCase();
 
     var filtered = state.allEvents.filter(function (event) {
-      if (decisionFilter && String(event.decision || '').toLowerCase().indexOf(decisionFilter) === -1) return false;
+      if (decisionFilter && !liveDecisionMatches(event, decisionFilter)) return false;
       if (!search) return true;
 
       var hay =
@@ -1396,7 +1753,7 @@
           '<td title="' + esc(taint) + '">' + esc(taint) + '</td>' +
           '<td><span class="decision ' + decisionClass(event.decision) + '">' + esc(String(event.decision || 'pending')) + '</span></td>' +
           '<td>' + auditStateLabel(event) + '</td>' +
-          '<td class="audit-row-focus"><button type="button" class="btn btn-secondary" onclick="window.focusAuditEvent(\'' + esc(event.id || '') + '\')">Focus</button></td>' +
+          '<td class="audit-row-focus"><button type="button" class="btn btn-secondary" data-action="focus-audit-event" data-event-id="' + escAttr(event.id || '') + '">Focus</button></td>' +
         '</tr>'
       );
     }).join('');
@@ -1407,11 +1764,13 @@
   function loadEvents() {
     return fetch('/api/events', { headers: authHeaders() })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
+        return ensureOkResponse(response, 'Failed to load events.');
+      })
+      .then(function (response) {
         return response.json();
       })
       .then(function (data) {
-        state.allEvents = Array.isArray(data) ? data.slice().reverse() : [];
+        state.allEvents = Array.isArray(data) ? data.slice().reverse().slice(0, MAX_STORED_EVENTS) : [];
         if (!findEventById(state.selectedEventId)) {
           state.selectedEventId = state.allEvents.length ? state.allEvents[0].id : '';
         }
@@ -1419,8 +1778,8 @@
         renderPoliciesWorkspace();
         renderAuditTable();
       })
-      .catch(function () {
-        handleRequestFailure();
+      .catch(function (err) {
+        handleRequestFailure(err);
         renderLiveLog();
         renderAuditTable();
       });
@@ -1429,7 +1788,9 @@
   function loadMutedAlerts() {
     return fetch('/api/muted-alerts', { headers: authHeaders() })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
+        return ensureOkResponse(response, 'Failed to load muted alerts.');
+      })
+      .then(function (response) {
         return response.json();
       })
       .then(function (data) {
@@ -1438,23 +1799,27 @@
         renderPoliciesWorkspace();
         renderAuditTable();
       })
-      .catch(function () {
-        handleRequestFailure();
-        document.getElementById('muted-alerts-list').innerHTML =
-          '<div class="empty-state">' + (backendState === 'unauthorized' ? 'Unauthorized. Reopen NARC with the current token.' : 'Failed to load muted alerts') + '</div>';
+      .catch(function (err) {
+        handleRequestFailure(err);
+        var list = document.getElementById('muted-alerts-list');
+        if (list) {
+          list.innerHTML = '<div class="empty-state">' + esc(errorMessageForUser(err, 'Failed to load muted alerts')) + '</div>';
+        }
       });
   }
 
   function loadSettings() {
     return fetch('/api/settings', { headers: authHeaders() })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
+        return ensureOkResponse(response, 'Failed to load watchlist.');
+      })
+      .then(function (response) {
         return response.json();
       })
       .then(applySettingsSnapshot)
-      .catch(function () {
-        handleRequestFailure();
-        setWatchlistStatus(backendState === 'unauthorized' ? 'Unauthorized. Reopen NARC with the current token.' : 'Failed to load watchlist', 'error');
+      .catch(function (err) {
+        handleRequestFailure(err);
+        setWatchlistStatus(errorMessageForUser(err, 'Failed to load watchlist'), 'error');
       });
   }
 
@@ -1473,6 +1838,49 @@
 
   function refreshRulesData() {
     return Promise.all([loadMutedAlerts(), loadSettings()]);
+  }
+
+  function loadTaint() {
+    return fetch('/api/taint', { headers: authHeaders() })
+      .then(function (response) {
+        return ensureOkResponse(response, 'Failed to load taint state.');
+      })
+      .then(function (response) {
+        return response.json();
+      })
+      .then(applyTaintSnapshot)
+      .catch(function (err) {
+        handleRequestFailure(err);
+      });
+  }
+
+  function applyTaintSnapshot(data) {
+    var next = data && typeof data === 'object' ? data : {};
+    state.taint = {
+      boot_id: next.boot_id || '',
+      live_processes: (next.live_processes && typeof next.live_processes === 'object') ? next.live_processes : {},
+      derived_files: (next.derived_files && typeof next.derived_files === 'object') ? next.derived_files : {},
+      historical_processes: Array.isArray(next.historical_processes) ? next.historical_processes : []
+    };
+    updateTaintBadge();
+    renderTaintView();
+    renderPolicyFocusPanel();
+  }
+
+  function scheduleLiveUpdate() {
+    if (liveUpdateFrame) return;
+    if (typeof window.requestAnimationFrame !== 'function') {
+      renderLiveLog();
+      renderPolicyFocusPanel();
+      if (state.activeMode === 'audit') renderAuditTable();
+      return;
+    }
+    liveUpdateFrame = window.requestAnimationFrame(function () {
+      liveUpdateFrame = 0;
+      renderLiveLog();
+      renderPolicyFocusPanel();
+      if (state.activeMode === 'audit') renderAuditTable();
+    });
   }
 
   // ── WebSocket ──
@@ -1502,31 +1910,43 @@
       if (msg.type === 'auth_ok') {
         authenticated = true;
         setBackendState('connected');
+        if (wsHasConnectedOnce) {
+          loadEvents();
+          loadSettings();
+          loadMutedAlerts();
+          loadTaint();
+        }
+        wsHasConnectedOnce = true;
         return;
       }
       if (!authenticated) return;
 
       if (msg.type === 'prompt' && msg.data && msg.data.event) {
         upsertEventRecord(msg.data.event);
+        if (!state.selectedEventId && msg.data.event.id) state.selectedEventId = msg.data.event.id;
+        scheduleLiveUpdate();
       } else if (msg.type === 'event' && msg.data) {
         upsertEventRecord(msg.data);
+        if (!state.selectedEventId && msg.data.id) state.selectedEventId = msg.data.id;
+        scheduleLiveUpdate();
       } else if (msg.type === 'event_update' && msg.data) {
         upsertEventRecord(msg.data);
+        if (!state.selectedEventId && msg.data.id) state.selectedEventId = msg.data.id;
         refreshRulesData();
+        loadTaint();
+        renderLiveLog();
+        renderPolicyFocusPanel();
+        if (state.activeMode === 'audit') renderAuditTable();
       } else if (msg.type === 'settings_update' && msg.data) {
         applySettingsSnapshot(msg.data);
-      } else {
-        return;
+        renderPolicyFocusPanel();
+      } else if (msg.type === 'taint_update' && msg.data) {
+        applyTaintSnapshot(msg.data);
       }
-
-      if (!state.selectedEventId && msg.data && msg.data.id) state.selectedEventId = msg.data.id;
-      renderLiveLog();
-      renderPolicyFocusPanel();
-      if (state.activeMode === 'audit') renderAuditTable();
     });
 
-    ws.addEventListener('close', function () {
-      if (opened && !authenticated && TOKEN) {
+    ws.addEventListener('close', function (evt) {
+      if (opened && !authenticated && TOKEN && evt && evt.code === 1008) {
         setBackendState('unauthorized');
         return;
       }
@@ -1559,17 +1979,18 @@
       body: JSON.stringify({ enforcement_paused: next })
     })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('save');
+        return ensureOkResponse(response, 'Failed to update enforcement state.');
+      })
+      .then(function (response) {
         return response.json();
       })
       .then(function (data) {
         applySettingsSnapshot(data);
         setWorkspaceFlash(next ? 'Enforcement paused. Events still log, but rules are not enforced.' : 'Enforcement resumed.', 'success');
       })
-      .catch(function () {
-        handleRequestFailure();
-        setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized. Reopen NARC with the current token.' : 'Failed to update enforcement state.', 'error');
+      .catch(function (err) {
+        handleRequestFailure(err);
+        setWorkspaceFlash(errorMessageForUser(err, 'Failed to update enforcement state.'), 'error');
       });
   }
 
@@ -1602,6 +2023,7 @@
     }
 
     resetWatchlistFiltersForJump();
+    delete state.collapsedSections[target.section];
     state.expandedEntries[target.entryId] = true;
     setRulesView('watchlist');
 
@@ -1628,14 +2050,15 @@
       body: JSON.stringify({})
     })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('request');
+        return ensureOkResponse(response, 'Action failed.');
+      })
+      .then(function () {
         setWorkspaceFlash(successMessage, 'success');
         if (afterSuccess) afterSuccess();
       })
-      .catch(function () {
-        handleRequestFailure();
-        setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized. Reopen NARC with the current token.' : 'Action failed.', 'error');
+      .catch(function (err) {
+        handleRequestFailure(err);
+        setWorkspaceFlash(errorMessageForUser(err, 'Action failed.'), 'error');
       });
   }
 
@@ -1643,6 +2066,17 @@
     withEventAction(eventId, '/allow', 'Saved allow rule.', function () {
       markReviewedEvent(eventId, 'allow_future');
       refreshRulesData();
+      renderLiveLog();
+      renderPoliciesWorkspace();
+      renderAuditTable();
+    });
+  };
+
+  window.trustEventPolicy = function (eventId) {
+    withEventAction(eventId, '/trust', 'Saved allow & trust rule (no taint).', function () {
+      markReviewedEvent(eventId, 'allow_trust');
+      refreshRulesData();
+      loadTaint();
       renderLiveLog();
       renderPoliciesWorkspace();
       renderAuditTable();
@@ -1657,6 +2091,61 @@
       renderPoliciesWorkspace();
       renderAuditTable();
     });
+  };
+
+  window.untaintProcess = function (pid) {
+    fetch('/api/taint/processes/' + encodeURIComponent(pid), {
+      method: 'DELETE',
+      headers: authHeaders()
+    })
+      .then(function (response) {
+        return ensureOkResponse(response, 'Failed to untaint process.');
+      })
+      .then(function () {
+        setWorkspaceFlash('Untainted PID ' + pid + '.', 'success');
+        return loadTaint();
+      })
+      .catch(function (err) {
+        handleRequestFailure(err);
+        setWorkspaceFlash(errorMessageForUser(err, 'Failed to untaint process.'), 'error');
+      });
+  };
+
+  window.removeDerivedFile = function (path) {
+    fetch('/api/taint/files?path=' + encodeURIComponent(path), {
+      method: 'DELETE',
+      headers: authHeaders()
+    })
+      .then(function (response) {
+        return ensureOkResponse(response, 'Failed to remove derived file.');
+      })
+      .then(function () {
+        setWorkspaceFlash('Removed derived watched file.', 'success');
+        return loadTaint();
+      })
+      .catch(function (err) {
+        handleRequestFailure(err);
+        setWorkspaceFlash(errorMessageForUser(err, 'Failed to remove derived file.'), 'error');
+      });
+  };
+
+  window.clearAllTaints = function () {
+    fetch('/api/taint/clear', {
+      method: 'POST',
+      headers: jsonHeaders(),
+      body: JSON.stringify({})
+    })
+      .then(function (response) {
+        return ensureOkResponse(response, 'Failed to clear taints.');
+      })
+      .then(function () {
+        setWorkspaceFlash('Cleared all live taints and derived files.', 'success');
+        return loadTaint();
+      })
+      .catch(function (err) {
+        handleRequestFailure(err);
+        setWorkspaceFlash(errorMessageForUser(err, 'Failed to clear taints.'), 'error');
+      });
   };
 
   window.ackEvent = function (eventId) {
@@ -1684,22 +2173,29 @@
       headers: authHeaders()
     })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('delete');
+        return ensureOkResponse(response, 'Failed to unsilence muted alert.');
+      })
+      .then(function () {
         setWorkspaceFlash('Muted alert removed.', 'success');
         loadMutedAlerts();
       })
-      .catch(function () {
-        handleRequestFailure();
-        setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized. Reopen NARC with the current token.' : 'Failed to unsilence muted alert.', 'error');
+      .catch(function (err) {
+        handleRequestFailure(err);
+        setWorkspaceFlash(errorMessageForUser(err, 'Failed to unsilence muted alert.'), 'error');
       });
   };
 
   // ── Watchlist section/entry/rule interactions ──
 
   window.toggleWatchlistSection = function (headerEl) {
-    var section = headerEl.closest('.wl-section');
-    if (section) section.classList.toggle('open');
+    var sectionEl = headerEl && headerEl.closest ? headerEl.closest('.wl-section') : null;
+    var sectionName = (headerEl && headerEl.dataset && headerEl.dataset.section) || (sectionEl && sectionEl.dataset && sectionEl.dataset.section) || '';
+    if (sectionName) {
+      state.collapsedSections[sectionName] = !state.collapsedSections[sectionName];
+    }
+    if (sectionEl) {
+      sectionEl.classList.toggle('open', !state.collapsedSections[sectionName]);
+    }
   };
 
   window.toggleWatchlistEntry = function (entryId) {
@@ -1712,6 +2208,7 @@
   };
 
   window.beginAddEntry = function (section) {
+    delete state.collapsedSections[section];
     state.addingEntry = section;
     renderWatchlistAccordion();
   };
@@ -1737,15 +2234,16 @@
       body: JSON.stringify(body)
     })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('add-entry');
+        return ensureOkResponse(response, 'Failed to add entry.');
+      })
+      .then(function () {
         state.addingEntry = null;
         setWorkspaceFlash('Entry added to ' + meta.label + '.', 'success');
         return loadSettings();
       })
-      .catch(function () {
-        handleRequestFailure();
-        setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to add entry.', 'error');
+      .catch(function (err) {
+        handleRequestFailure(err);
+        setWorkspaceFlash(errorMessageForUser(err, 'Failed to add entry.'), 'error');
       });
   };
 
@@ -1757,35 +2255,43 @@
       state.editingRule = null;
     }
 
-    state.pendingDeletes.entries[entryId] = {
+    var pending = {
       section: section,
       entryId: entryId,
       originalIndex: entryRecord.index,
       snapshot: cloneData(entryRecord.entry),
       wasExpanded: !!state.expandedEntries[entryId],
       restoring: false,
-      isFading: false
+      isFading: false,
+      deleteFailed: false,
+      deletePromise: null
     };
-    schedulePendingDelete(state.pendingDeletes.entries[entryId], function () {
+    state.pendingDeletes.entries[entryId] = pending;
+    schedulePendingDelete(pending, function () {
       expirePendingEntryDelete(entryId);
     });
     renderWatchlistAccordion();
 
-    fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(entryId), {
+    pending.deletePromise = fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(entryId), {
       method: 'DELETE',
       headers: authHeaders()
     })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('delete-entry');
-        setWorkspaceFlash('Entry removed. Undo available for 5 seconds.', 'success');
-        return loadSettings();
+        return ensureOkResponse(response, 'Failed to remove entry.');
       })
-      .catch(function () {
+      .then(function () {
+        if (!pending.restoring) {
+          setWorkspaceFlash('Entry removed. Undo available for 5 seconds.', 'success');
+          return loadSettings();
+        }
+        return null;
+      })
+      .catch(function (err) {
+        pending.deleteFailed = true;
         clearPendingEntryDelete(entryId);
         renderWatchlistAccordion();
-        handleRequestFailure();
-        setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to remove entry.', 'error');
+        handleRequestFailure(err);
+        setWorkspaceFlash(errorMessageForUser(err, 'Failed to remove entry.'), 'error');
       });
   };
 
@@ -1804,22 +2310,20 @@
     clearScheduledPendingDelete(pending);
     renderWatchlistAccordion();
 
-    Promise.resolve()
+    Promise.resolve(pending.deletePromise)
       .then(function () {
-        var existing = findEntryByIdentity(section, snapshot);
-        if (existing) {
-          restoredEntryID = existing.id;
-          return existing;
+        if (pending.deleteFailed) {
+          return { skipped: true };
         }
-
         return fetch('/api/watchlist/' + encodeURIComponent(section), {
           method: 'POST',
           headers: jsonHeaders(),
           body: JSON.stringify(buildEntryRequestBody(section, snapshot))
         })
           .then(function (response) {
-            if (!handleResponseState(response)) throw new Error('unauthorized');
-            if (!response.ok) throw new Error('restore-entry');
+            return ensureOkResponse(response, 'Failed to restore entry.');
+          })
+          .then(function (response) {
             return response.json();
           })
           .then(function (createdEntry) {
@@ -1827,7 +2331,8 @@
             return createdEntry;
           });
       })
-      .then(function () {
+      .then(function (result) {
+        if (result && result.skipped) return result;
         var rules = snapshot.rules || [];
         var chain = Promise.resolve();
 
@@ -1841,8 +2346,9 @@
                 body: JSON.stringify(body)
               })
                 .then(function (response) {
-                  if (!handleResponseState(response)) throw new Error('unauthorized');
-                  if (!response.ok) throw new Error('restore-entry-rule');
+                  return ensureOkResponse(response, 'Failed to restore entry rule.');
+                })
+                .then(function (response) {
                   return response.json();
                 })
                 .then(function (createdRule) {
@@ -1856,8 +2362,7 @@
                   });
                 })
                 .then(function (response) {
-                  if (!handleResponseState(response)) throw new Error('unauthorized');
-                  if (!response.ok) throw new Error('restore-entry-rule-sync');
+                  return ensureOkResponse(response, 'Failed to restore entry rule.');
                 });
             });
           })(cloneData(rules[i]));
@@ -1865,7 +2370,8 @@
 
         return chain;
       })
-      .then(function () {
+      .then(function (result) {
+        if (result && result.skipped) return result;
         if (restoredRuleIDs.length <= 1) return null;
         return fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(restoredEntryID) + '/rules/reorder', {
           method: 'PUT',
@@ -1873,14 +2379,15 @@
           body: JSON.stringify({ rule_ids: restoredRuleIDs })
         })
           .then(function (response) {
-            if (!handleResponseState(response)) throw new Error('unauthorized');
-            if (!response.ok) throw new Error('restore-entry-reorder');
+            return ensureOkResponse(response, 'Failed to restore rule order.');
           });
       })
-      .then(function () {
+      .then(function (result) {
+        if (result && result.skipped) return result;
         return loadSettings();
       })
-      .then(function () {
+      .then(function (result) {
+        if (result && result.skipped) return;
         clearPendingRuleDeletesForEntry(section, entryId);
         clearPendingEntryDelete(entryId);
         delete state.expandedEntries[entryId];
@@ -1893,16 +2400,17 @@
         renderWatchlistAccordion();
         setWorkspaceFlash('Entry restored.', 'success');
       })
-      .catch(function () {
+      .catch(function (err) {
         pending.restoring = false;
         schedulePendingDelete(pending, function () {
           expirePendingEntryDelete(entryId);
         });
+        handleRequestFailure(err);
         loadSettings()
           .catch(function () {})
           .then(function () {
             renderWatchlistAccordion();
-            setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to restore entry.', 'error');
+            setWorkspaceFlash(errorMessageForUser(err, 'Failed to restore entry.'), 'error');
           });
       });
   };
@@ -1926,6 +2434,20 @@
     renderWatchlistAccordion();
   };
 
+  window.syncRuleEditorNoTaint = function () {
+    var wrap = document.getElementById('rule-editor-no-taint-wrap');
+    var input = document.getElementById('rule-editor-no-taint');
+    var decisionInput = document.getElementById('rule-editor-decision');
+    var typeInput = document.getElementById('rule-editor-type');
+    if (!wrap || !input || !decisionInput || !state.editingRule) return;
+    var section = state.editingRule.section;
+    var ruleType = section === 'executables' ? (typeInput ? typeInput.value : 'file') : (section === 'network' ? 'network' : 'file');
+    var allowed = ruleType === 'file' && decisionInput.value === 'allow';
+    wrap.hidden = !allowed;
+    input.disabled = !allowed;
+    if (!allowed) input.checked = false;
+  };
+
   window.saveRuleEditor = function () {
     if (!state.editingRule) return;
     var section = state.editingRule.section;
@@ -1937,16 +2459,20 @@
     var decisionInput = document.getElementById('rule-editor-decision');
     var enabledInput = document.getElementById('rule-editor-enabled');
     var typeInput = document.getElementById('rule-editor-type');
+    var noTaintInput = document.getElementById('rule-editor-no-taint');
 
     if (!targetInput || !decisionInput) return;
 
     var target = targetInput.value.trim();
     var decision = decisionInput.value;
     var enabled = enabledInput ? enabledInput.checked : true;
+    var ruleType = isExeSection ? (typeInput ? typeInput.value : 'file') : (section === 'network' ? 'network' : 'file');
+    var noTaint = !!(noTaintInput && !noTaintInput.disabled && noTaintInput.checked && ruleType === 'file' && decision === 'allow');
 
     var body = {
       decision: decision,
-      enabled: enabled
+      enabled: enabled,
+      no_taint: noTaint
     };
 
     if (isExeSection) {
@@ -1957,6 +2483,12 @@
     }
 
     if (ruleId) {
+      var existingRule = state.editingRule.rule || (findRuleRecord(ruleId) && findRuleRecord(ruleId).rule) || null;
+      if (existingRule) {
+        if (existingRule.order) body.order = existingRule.order;
+        if (existingRule.expires) body.expires = existingRule.expires;
+      }
+
       // Update existing rule
       fetch('/api/watchlist/rules/' + encodeURIComponent(ruleId), {
         method: 'PUT',
@@ -1964,15 +2496,16 @@
         body: JSON.stringify(body)
       })
         .then(function (response) {
-          if (!handleResponseState(response)) throw new Error('unauthorized');
-          if (!response.ok) throw new Error('update-rule');
+          return ensureOkResponse(response, 'Failed to update rule.');
+        })
+        .then(function () {
           state.editingRule = null;
           setWorkspaceFlash('Rule updated.', 'success');
           return loadSettings();
         })
-        .catch(function () {
-          handleRequestFailure();
-          setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to update rule.', 'error');
+        .catch(function (err) {
+          handleRequestFailure(err);
+          setWorkspaceFlash(errorMessageForUser(err, 'Failed to update rule.'), 'error');
         });
     } else {
       // Add new rule
@@ -1982,15 +2515,16 @@
         body: JSON.stringify(body)
       })
         .then(function (response) {
-          if (!handleResponseState(response)) throw new Error('unauthorized');
-          if (!response.ok) throw new Error('add-rule');
+          return ensureOkResponse(response, 'Failed to add rule.');
+        })
+        .then(function () {
           state.editingRule = null;
           setWorkspaceFlash('Rule added.', 'success');
           return loadSettings();
         })
-        .catch(function () {
-          handleRequestFailure();
-          setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to add rule.', 'error');
+        .catch(function (err) {
+          handleRequestFailure(err);
+          setWorkspaceFlash(errorMessageForUser(err, 'Failed to add rule.'), 'error');
         });
     }
   };
@@ -2003,35 +2537,43 @@
       state.editingRule = null;
     }
 
-    state.pendingDeletes.rules[ruleId] = {
+    var pending = {
       section: ruleRecord.section,
       entryId: ruleRecord.entryId,
       ruleId: ruleId,
       originalIndex: ruleRecord.ruleIndex,
       snapshot: cloneData(ruleRecord.rule),
       restoring: false,
-      isFading: false
+      isFading: false,
+      deleteFailed: false,
+      deletePromise: null
     };
-    schedulePendingDelete(state.pendingDeletes.rules[ruleId], function () {
+    state.pendingDeletes.rules[ruleId] = pending;
+    schedulePendingDelete(pending, function () {
       expirePendingRuleDelete(ruleId);
     });
     renderWatchlistAccordion();
 
-    fetch('/api/watchlist/rules/' + encodeURIComponent(ruleId), {
+    pending.deletePromise = fetch('/api/watchlist/rules/' + encodeURIComponent(ruleId), {
       method: 'DELETE',
       headers: authHeaders()
     })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('delete-rule');
-        setWorkspaceFlash('Rule deleted. Undo available for 5 seconds.', 'success');
-        return loadSettings();
+        return ensureOkResponse(response, 'Failed to delete rule.');
       })
-      .catch(function () {
+      .then(function () {
+        if (!pending.restoring) {
+          setWorkspaceFlash('Rule deleted. Undo available for 5 seconds.', 'success');
+          return loadSettings();
+        }
+        return null;
+      })
+      .catch(function (err) {
+        pending.deleteFailed = true;
         clearPendingRuleDelete(ruleId);
         renderWatchlistAccordion();
-        handleRequestFailure();
-        setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to delete rule.', 'error');
+        handleRequestFailure(err);
+        setWorkspaceFlash(errorMessageForUser(err, 'Failed to delete rule.'), 'error');
       });
   };
 
@@ -2049,31 +2591,40 @@
     clearScheduledPendingDelete(pending);
     renderWatchlistAccordion();
 
-    fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(entryId) + '/rules', {
-      method: 'POST',
-      headers: jsonHeaders(),
-      body: JSON.stringify(body)
-    })
-      .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('restore-rule');
-        return response.json();
-      })
-      .then(function (createdRule) {
-        restoredRuleID = (createdRule && createdRule.id) || '';
-        if (!restoredRuleID) throw new Error('restore-rule-id');
-        return fetch('/api/watchlist/rules/' + encodeURIComponent(restoredRuleID), {
-          method: 'PUT',
+    Promise.resolve(pending.deletePromise)
+      .then(function () {
+        if (pending.deleteFailed) {
+          return { skipped: true };
+        }
+        return fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(entryId) + '/rules', {
+          method: 'POST',
           headers: jsonHeaders(),
           body: JSON.stringify(body)
-        });
+        })
+          .then(function (response) {
+            return ensureOkResponse(response, 'Failed to restore rule.');
+          })
+          .then(function (response) {
+            return response.json();
+          })
+          .then(function (createdRule) {
+            restoredRuleID = (createdRule && createdRule.id) || '';
+            if (!restoredRuleID) throw new Error('restore-rule-id');
+            return fetch('/api/watchlist/rules/' + encodeURIComponent(restoredRuleID), {
+              method: 'PUT',
+              headers: jsonHeaders(),
+              body: JSON.stringify(body)
+            });
+          })
+          .then(function (response) {
+            return ensureOkResponse(response, 'Failed to sync restored rule.');
+          })
+          .then(function () {
+            return loadSettings();
+          });
       })
-      .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('restore-rule-sync');
-        return loadSettings();
-      })
-      .then(function () {
+      .then(function (result) {
+        if (result && result.skipped) return result;
         var entryRecord = findEntryRecord(section, entryId);
         if (!entryRecord) throw new Error('restore-rule-entry');
 
@@ -2094,29 +2645,31 @@
           method: 'PUT',
           headers: jsonHeaders(),
           body: JSON.stringify({ rule_ids: ruleIDs })
-        });
+        })
+          .then(function (response) {
+            return ensureOkResponse(response, 'Failed to restore rule order.');
+          })
+          .then(function () {
+            return loadSettings();
+          });
       })
-      .then(function (response) {
-        if (!response) return null;
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('restore-rule-reorder');
-        return loadSettings();
-      })
-      .then(function () {
+      .then(function (result) {
+        if (result && result.skipped) return;
         clearPendingRuleDelete(ruleId);
         renderWatchlistAccordion();
         setWorkspaceFlash('Rule restored.', 'success');
       })
-      .catch(function () {
+      .catch(function (err) {
         pending.restoring = false;
         schedulePendingDelete(pending, function () {
           expirePendingRuleDelete(ruleId);
         });
+        handleRequestFailure(err);
         loadSettings()
           .catch(function () {})
           .then(function () {
             renderWatchlistAccordion();
-            setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to restore rule.', 'error');
+            setWorkspaceFlash(errorMessageForUser(err, 'Failed to restore rule.'), 'error');
           });
       });
   };
@@ -2198,13 +2751,14 @@
       body: JSON.stringify({ rule_ids: ruleIds })
     })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('reorder');
+        return ensureOkResponse(response, 'Failed to reorder rules.');
+      })
+      .then(function () {
         return loadSettings();
       })
-      .catch(function () {
-        handleRequestFailure();
-        setWorkspaceFlash(backendState === 'unauthorized' ? 'Unauthorized.' : 'Failed to reorder rules.', 'error');
+      .catch(function (err) {
+        handleRequestFailure(err);
+        setWorkspaceFlash(errorMessageForUser(err, 'Failed to reorder rules.'), 'error');
       });
   });
 
@@ -2269,8 +2823,9 @@
       body: JSON.stringify({ watchlist_text: document.getElementById('watchlist-input').value })
     })
       .then(function (response) {
-        if (!handleResponseState(response)) throw new Error('unauthorized');
-        if (!response.ok) throw new Error('save');
+        return ensureOkResponse(response, 'Failed to save watchlist.');
+      })
+      .then(function (response) {
         return response.json();
       })
       .then(function (data) {
@@ -2285,15 +2840,120 @@
         renderLiveLog();
         renderAuditTable();
       })
-      .catch(function () {
-        handleRequestFailure();
-        setWatchlistStatus(backendState === 'unauthorized' ? 'Unauthorized. Reopen NARC with the current token.' : 'Failed to save watchlist', 'error');
+      .catch(function (err) {
+        handleRequestFailure(err);
+        setWatchlistStatus(errorMessageForUser(err, 'Failed to save watchlist'), 'error');
       });
   });
 
   var enforcementToggle = document.getElementById('enforcement-toggle');
   if (enforcementToggle) {
     enforcementToggle.addEventListener('click', toggleEnforcementPaused);
+  }
+
+  var clearAllTaintsBtn = document.getElementById('btn-clear-all-taints');
+  if (clearAllTaintsBtn) {
+    clearAllTaintsBtn.addEventListener('click', function () {
+      window.clearAllTaints();
+    });
+  }
+
+  // ── Delegated action handlers (CSP-safe, no inline onclick/onchange) ──
+
+  var appShell = document.getElementById('app-shell');
+  if (appShell) {
+    appShell.addEventListener('click', function (evt) {
+      var target = evt.target && evt.target.closest ? evt.target.closest('[data-action]') : null;
+      if (!target) return;
+
+      var action = target.getAttribute('data-action');
+      switch (action) {
+        case 'allow-event':
+          window.allowEventPolicy(target.getAttribute('data-id') || '');
+          break;
+        case 'deny-event':
+          window.denyEventPolicy(target.getAttribute('data-id') || '');
+          break;
+        case 'ack-event':
+          window.ackEvent(target.getAttribute('data-id') || '');
+          break;
+        case 'mute-event':
+          window.muteEventAlert(target.getAttribute('data-id') || '');
+          break;
+        case 'unsilence-muted':
+          window.unsilenceMutedAlert(target.getAttribute('data-id') || '');
+          break;
+        case 'trust-event':
+          window.trustEventPolicy(target.getAttribute('data-event-id') || '');
+          break;
+        case 'untaint-process':
+          window.untaintProcess(target.getAttribute('data-taint-pid') || '');
+          break;
+        case 'remove-derived-file':
+          window.removeDerivedFile(target.getAttribute('data-file-path') || '');
+          break;
+        case 'jump-matching-rule':
+          window.jumpToMatchingRuleForSelectedEvent();
+          break;
+        case 'select-live-event':
+          window.selectLiveEvent(target.getAttribute('data-event-id') || '');
+          break;
+        case 'focus-audit-event':
+          window.focusAuditEvent(target.getAttribute('data-event-id') || '');
+          break;
+        case 'toggle-section':
+          window.toggleWatchlistSection(target);
+          break;
+        case 'begin-add-entry':
+          window.beginAddEntry(target.getAttribute('data-section') || '');
+          break;
+        case 'submit-add-entry':
+          window.submitAddEntry(target.getAttribute('data-section') || '');
+          break;
+        case 'cancel-add-entry':
+          window.cancelAddEntry();
+          break;
+        case 'toggle-entry':
+          window.toggleWatchlistEntry(target.getAttribute('data-entry-id') || '');
+          break;
+        case 'delete-entry':
+          window.deleteWatchlistEntry(target.getAttribute('data-section') || '', target.getAttribute('data-entry-id') || '');
+          break;
+        case 'undo-delete-entry':
+          window.undoDeleteWatchlistEntry(target.getAttribute('data-entry-id') || '');
+          break;
+        case 'add-rule':
+          window.addWatchlistRule(target.getAttribute('data-section') || '', target.getAttribute('data-entry-id') || '');
+          break;
+        case 'edit-rule':
+          window.editWatchlistRule(
+            target.getAttribute('data-section') || '',
+            target.getAttribute('data-entry-id') || '',
+            target.getAttribute('data-rule-id') || ''
+          );
+          break;
+        case 'delete-rule':
+          window.deleteWatchlistRule(target.getAttribute('data-rule-id') || '');
+          break;
+        case 'undo-delete-rule':
+          window.undoDeleteWatchlistRule(target.getAttribute('data-rule-id') || '');
+          break;
+        case 'save-rule-editor':
+          window.saveRuleEditor();
+          break;
+        case 'cancel-rule-editor':
+          window.cancelRuleEditor();
+          break;
+      }
+    });
+
+    appShell.addEventListener('change', function (evt) {
+      var target = evt.target && evt.target.closest ? evt.target.closest('[data-change-action]') : null;
+      if (!target) return;
+      if (target.getAttribute('data-change-action') === 'sync-rule-no-taint') {
+        window.syncRuleEditorNoTaint();
+      }
+    });
   }
 
   // ── Init ──
@@ -2304,6 +2964,7 @@
     loadEvents();
     loadMutedAlerts();
     loadSettings();
+    loadTaint();
     connectWS();
   }
 

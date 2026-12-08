@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/victortrac/narc/internal/userctx"
@@ -54,8 +55,14 @@ func (s *Store) RestoreForBoot(bootID string) (State, error) {
 	}
 
 	state = normalizeState(state)
-	if state.BootID != "" && state.BootID != bootID {
-		for _, proc := range state.LiveProcesses {
+	if len(state.LiveProcesses) > 0 && (state.BootID == "" || bootID == "" || state.BootID != bootID) {
+		pids := make([]uint32, 0, len(state.LiveProcesses))
+		for pid := range state.LiveProcesses {
+			pids = append(pids, pid)
+		}
+		slices.Sort(pids)
+		for _, pid := range pids {
+			proc := state.LiveProcesses[pid]
 			state.HistoricalProcesses = append(state.HistoricalProcesses, HistoricalProcess{
 				PID:           proc.PID,
 				UID:           proc.UID,
@@ -95,7 +102,7 @@ func (s *Store) loadLocked() (State, error) {
 }
 
 func (s *Store) saveLocked(state State) error {
-	if err := userctx.EnsureDirOwned(filepath.Dir(s.path), 0755); err != nil {
+	if err := userctx.EnsureDirOwned(filepath.Dir(s.path), 0700); err != nil {
 		return err
 	}
 
@@ -104,7 +111,7 @@ func (s *Store) saveLocked(state State) error {
 		return err
 	}
 
-	return userctx.WriteFileOwnedAtomic(s.path, data, 0644, ".taint-state-*.tmp")
+	return userctx.WriteFileOwnedAtomic(s.path, data, 0600, ".taint-state-*.tmp")
 }
 
 func zeroState() State {

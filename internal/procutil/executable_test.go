@@ -2,6 +2,8 @@ package procutil
 
 import (
 	"errors"
+	"os"
+	"runtime"
 	"testing"
 )
 
@@ -48,5 +50,42 @@ func TestResolveExecutableReturnsBlankWhenUnresolvable(t *testing.T) {
 
 	if got != "" {
 		t.Fatalf("resolveExecutable() = %q, want blank", got)
+	}
+}
+
+func TestResolveExecutableStrictReturnsProcPath(t *testing.T) {
+	got := resolveExecutableStrict(42, func(pid uint32) string {
+		if pid != 42 {
+			t.Fatalf("pid = %d, want 42", pid)
+		}
+		return " /usr/bin/python3 \n"
+	})
+	if got != "/usr/bin/python3" {
+		t.Fatalf("resolveExecutableStrict() = %q, want %q", got, "/usr/bin/python3")
+	}
+}
+
+func TestResolveExecutableStrictDoesNotFallbackWhenUnreadable(t *testing.T) {
+	got := resolveExecutableStrict(42, func(uint32) string { return "" })
+	if got != "" {
+		t.Fatalf("resolveExecutableStrict() = %q, want blank", got)
+	}
+
+	if got := resolveExecutableStrict(42, nil); got != "" {
+		t.Fatalf("resolveExecutableStrict(nil) = %q, want blank", got)
+	}
+
+	if got := ResolveExecutableStrict(0); got != "" {
+		t.Fatalf("ResolveExecutableStrict(0) = %q, want blank", got)
+	}
+}
+
+func TestResolveExecutableStrictCurrentProcess(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux /proc/<pid>/exe check only")
+	}
+	got := ResolveExecutableStrict(uint32(os.Getpid()))
+	if got == "" {
+		t.Fatal("ResolveExecutableStrict(self) returned empty path")
 	}
 }

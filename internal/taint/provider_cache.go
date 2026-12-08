@@ -3,10 +3,27 @@ package taint
 import (
 	"context"
 	"errors"
+	"log"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 )
+
+const perDomainLookupTimeout = 5 * time.Second
+
+var nonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / shared address space
+	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / broadcast
+	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 IPv6 documentation
+}
 
 // NetIPResolver resolves hostnames to IP addresses.
 type NetIPResolver interface {
@@ -18,7 +35,9 @@ type ProviderCache struct {
 	mu              sync.RWMutex
 	resolver        NetIPResolver
 	providerDomains map[string][]string
+	providerOrder   []string
 	providerIPs     map[string]map[netip.Addr]struct{}
+	domainIPs       map[string]map[netip.Addr]struct{}
 }
 
 // FallbackResolver tries multiple resolvers in order until one succeeds.
@@ -34,16 +53,21 @@ type aggregatingResolver struct {
 // provider-to-domain seed list.
 func NewProviderCache(resolver NetIPResolver, providerDomains map[string][]string) *ProviderCache {
 	clonedDomains := make(map[string][]string, len(providerDomains))
+	providerOrder := make([]string, 0, len(providerDomains))
 	for provider, domains := range providerDomains {
 		cloned := make([]string, len(domains))
 		copy(cloned, domains)
 		clonedDomains[provider] = cloned
+		providerOrder = append(providerOrder, provider)
 	}
+	slices.Sort(providerOrder)
 
 	return &ProviderCache{
 		resolver:        resolver,
 		providerDomains: clonedDomains,
+		providerOrder:   providerOrder,
 		providerIPs:     make(map[string]map[netip.Addr]struct{}),
+		domainIPs:       make(map[string]map[netip.Addr]struct{}),
 	}
 }
 
@@ -52,17 +76,35 @@ func NewFallbackResolver(resolvers ...NetIPResolver) NetIPResolver {
 	return FallbackResolver{resolvers: resolvers}
 }
 
+func normalizeDNSServerAddr(server string) string {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(server); err == nil {
+		return server
+	}
+	host := strings.TrimPrefix(strings.TrimSuffix(server, "]"), "[")
+	if host == "" {
+		return ""
+	}
+	return net.JoinHostPort(host, "53")
+}
+
 // NewTrustedResolver constructs a fallback resolver using explicit DNS servers.
 func NewTrustedResolver(servers []string) NetIPResolver {
 	resolvers := make([]NetIPResolver, 0, len(servers))
 	for _, server := range servers {
-		serverAddr := server
+		serverAddr := normalizeDNSServerAddr(server)
+		if serverAddr == "" {
+			continue
+		}
 		resolvers = append(resolvers, resolverFuncAdapter(func(ctx context.Context, network, host string) ([]netip.Addr, error) {
 			r := &net.Resolver{
 				PreferGo: true,
-				Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+				Dial: func(ctx context.Context, dialNetwork, _ string) (net.Conn, error) {
 					var d net.Dialer
-					return d.DialContext(ctx, "udp", serverAddr)
+					return d.DialContext(ctx, dialNetwork, serverAddr)
 				},
 			}
 			return r.LookupNetIP(ctx, network, host)
@@ -79,14 +121,22 @@ func NewTrustedResolver(servers []string) NetIPResolver {
 func (r FallbackResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
 	var lastErr error
 	for _, resolver := range r.resolvers {
+		if resolver == nil {
+			continue
+		}
 		addrs, err := resolver.LookupNetIP(ctx, network, host)
-		if err == nil {
+		if err == nil && len(addrs) > 0 {
 			return addrs, nil
 		}
-		lastErr = err
+		if err != nil {
+			lastErr = err
+		}
 	}
 	if lastErr == nil {
-		lastErr = errors.New("no resolvers configured")
+		if len(r.resolvers) == 0 {
+			return nil, errors.New("no resolvers configured")
+		}
+		return nil, nil
 	}
 	return nil, lastErr
 }
@@ -131,29 +181,84 @@ func (f resolverFuncAdapter) LookupNetIP(ctx context.Context, network, host stri
 }
 
 // Refresh resolves all configured domains and rebuilds the provider IP map.
+// Non-public IPs are rejected. Single-domain failures preserve previous IPs for
+// that domain while still updating healthy providers; an error is returned only
+// if the resolver is nil or all configured domains fail.
 func (c *ProviderCache) Refresh(ctx context.Context) error {
-	next := make(map[string]map[netip.Addr]struct{}, len(c.providerDomains))
-	for provider, domains := range c.providerDomains {
+	if c.resolver == nil {
+		return errors.New("provider cache resolver is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	c.mu.RLock()
+	prevDomainIPs := make(map[string]map[netip.Addr]struct{}, len(c.domainIPs))
+	for domain, ips := range c.domainIPs {
+		copied := make(map[netip.Addr]struct{}, len(ips))
+		for addr := range ips {
+			copied[addr] = struct{}{}
+		}
+		prevDomainIPs[domain] = copied
+	}
+	c.mu.RUnlock()
+
+	nextProviderIPs := make(map[string]map[netip.Addr]struct{}, len(c.providerDomains))
+	nextDomainIPs := make(map[string]map[netip.Addr]struct{})
+	var (
+		errs           []error
+		totalDomains   int
+		succeededCount int
+	)
+
+	for _, provider := range c.providerOrder {
+		domains := c.providerDomains[provider]
 		ips := make(map[netip.Addr]struct{})
 		for _, domain := range domains {
-			resolved, err := c.resolver.LookupNetIP(ctx, "ip", domain)
+			totalDomains++
+			domainCtx, cancel := context.WithTimeout(ctx, perDomainLookupTimeout)
+			resolved, err := c.resolver.LookupNetIP(domainCtx, "ip", domain)
+			cancel()
 			if err != nil {
-				return err
+				errs = append(errs, err)
+				log.Printf("warning: provider cache lookup failed for %s (%s): %v", provider, domain, err)
+				if prev, ok := prevDomainIPs[domain]; ok {
+					preserved := make(map[netip.Addr]struct{}, len(prev))
+					for addr := range prev {
+						preserved[addr] = struct{}{}
+						ips[addr] = struct{}{}
+					}
+					nextDomainIPs[domain] = preserved
+				}
+				continue
 			}
+			succeededCount++
+			domainSet := make(map[netip.Addr]struct{}, len(resolved))
 			for _, addr := range resolved {
-				ips[addr.Unmap()] = struct{}{}
+				addr = addr.Unmap()
+				if !IsPublicIP(addr.String()) {
+					continue
+				}
+				domainSet[addr] = struct{}{}
+				ips[addr] = struct{}{}
 			}
+			nextDomainIPs[domain] = domainSet
 		}
-		next[provider] = ips
+		nextProviderIPs[provider] = ips
 	}
 
 	c.mu.Lock()
-	c.providerIPs = next
+	c.providerIPs = nextProviderIPs
+	c.domainIPs = nextDomainIPs
 	c.mu.Unlock()
+
+	if totalDomains > 0 && succeededCount == 0 {
+		return errors.Join(errs...)
+	}
 	return nil
 }
 
-// MatchProvider returns the first provider owning ip, if any.
+// MatchProvider returns the first provider (in sorted provider name order) owning ip, if any.
 func (c *ProviderCache) MatchProvider(ip string) (string, bool) {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
@@ -164,8 +269,8 @@ func (c *ProviderCache) MatchProvider(ip string) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	for provider, ips := range c.providerIPs {
-		if _, ok := ips[addr]; ok {
+	for _, provider := range c.providerOrder {
+		if _, ok := c.providerIPs[provider][addr]; ok {
 			return provider, true
 		}
 	}
@@ -189,17 +294,27 @@ func (c *ProviderCache) ProviderAddrs(provider string) []netip.Addr {
 	return out
 }
 
-// IsPublicIP reports whether ip is a public unicast address.
+// IsPublicIP reports whether ip is a globally routable public unicast address.
 func IsPublicIP(ip string) bool {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
 		return false
 	}
 	addr = addr.Unmap()
-	return addr.IsValid() &&
-		addr.IsGlobalUnicast() &&
-		!addr.IsLoopback() &&
-		!addr.IsPrivate() &&
-		!addr.IsLinkLocalUnicast() &&
-		!addr.IsLinkLocalMulticast()
+	if !addr.IsValid() ||
+		!addr.IsGlobalUnicast() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsMulticast() {
+		return false
+	}
+	for _, prefix := range nonPublicPrefixes {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
 }

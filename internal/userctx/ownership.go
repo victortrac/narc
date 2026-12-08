@@ -1,10 +1,14 @@
 package userctx
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 )
 
 // RealOwnership returns the uid/gid that should own persisted state files.
@@ -72,42 +76,58 @@ func shouldChown(euid, egid, uid, gid int) bool {
 	return euid != uid || egid != gid
 }
 
-// EnsureDirOwned creates dir if needed and aligns the final directory owner.
+// EnsureDirOwned creates dir if needed and aligns the final directory owner
+// using a file-descriptor chown on an O_NOFOLLOW directory handle to avoid
+// symlink TOCTOU races.
 func EnsureDirOwned(path string, mode os.FileMode) error {
-	if err := os.MkdirAll(path, mode); err != nil {
+	cleanPath := filepath.Clean(path)
+	if info, err := os.Lstat(cleanPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to follow symlink directory %s", cleanPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+
+	if mode == 0 {
+		mode = 0700
+	}
+	if err := os.MkdirAll(cleanPath, mode); err != nil {
+		return err
+	}
+
+	dirFile, err := os.OpenFile(cleanPath, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer dirFile.Close()
+
 	uid, gid := RealOwnership()
 	if shouldChown(os.Geteuid(), os.Getegid(), uid, gid) {
-		if err := os.Chown(path, uid, gid); err != nil {
+		if err := dirFile.Chown(uid, gid); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// WriteFileOwned writes data and aligns the file owner with the invoking user.
+// WriteFileOwned atomically writes data via a temporary file with fd-based
+// chmod/chown and aligns ownership with the invoking user without following
+// symlinks at path.
 func WriteFileOwned(path string, data []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, data, mode); err != nil {
-		return err
-	}
-	uid, gid := RealOwnership()
-	if shouldChown(os.Geteuid(), os.Getegid(), uid, gid) {
-		if err := os.Chown(path, uid, gid); err != nil {
-			return err
-		}
-	}
-	return nil
+	base := strings.ReplaceAll(filepath.Base(path), "*", "_")
+	return WriteFileOwnedAtomic(path, data, mode, "."+base+"-*.tmp")
 }
 
-// WriteFileOwnedAtomic writes data via a temp file and renames it into place.
+// WriteFileOwnedAtomic writes data via a temp file, applies fd-based chown and
+// chmod before closing, and atomically renames it into place.
 func WriteFileOwnedAtomic(path string, data []byte, mode os.FileMode, tempPattern string) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := EnsureDirOwned(dir, 0700); err != nil {
 		return err
+	}
+	if tempPattern == "" {
+		tempPattern = ".narc-*.tmp"
 	}
 
 	tmp, err := os.CreateTemp(dir, tempPattern)
@@ -115,33 +135,36 @@ func WriteFileOwnedAtomic(path string, data []byte, mode os.FileMode, tempPatter
 		return err
 	}
 	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
+
+	uid, gid := RealOwnership()
+	if shouldChown(os.Geteuid(), os.Getegid(), uid, gid) {
+		if err := tmp.Chown(uid, gid); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
 	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
 
-	uid, gid := RealOwnership()
-	if shouldChown(os.Geteuid(), os.Getegid(), uid, gid) {
-		if err := os.Chown(tmpPath, uid, gid); err != nil {
-			return err
-		}
-	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return err
 	}
-	if shouldChown(os.Geteuid(), os.Getegid(), uid, gid) {
-		if err := os.Chown(path, uid, gid); err != nil {
-			return err
-		}
-	}
+	renamed = true
 	return nil
 }

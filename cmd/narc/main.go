@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,25 +14,48 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/victortrac/narc/internal/auth"
+	"github.com/victortrac/narc/internal/config"
 	"github.com/victortrac/narc/internal/daemon"
 	"github.com/victortrac/narc/internal/tray"
 	"github.com/victortrac/narc/internal/userctx"
+	"gopkg.in/yaml.v3"
 )
 
 var configDir string
 var verbosity string
+var statusNoToken bool
 
 const requiredCaps = "cap_bpf,cap_perfmon,cap_sys_admin=ep"
 
+var trustedBinaryPaths = map[string][]string{
+	"sudo":   {"/usr/bin/sudo", "/bin/sudo"},
+	"setcap": {"/usr/sbin/setcap", "/sbin/setcap", "/usr/bin/setcap"},
+	"getcap": {"/usr/sbin/getcap", "/sbin/getcap", "/usr/bin/getcap"},
+}
+
 var (
+	statPath           = os.Stat
 	lookPath           = exec.LookPath
 	command            = exec.Command
 	execSelf           = syscall.Exec
 	stdout   io.Writer = os.Stdout
 	stderr   io.Writer = os.Stderr
+
+	statusHTTPClient = &http.Client{Timeout: 2 * time.Second}
+	openBrowser      = func(name, url string) error {
+		cmd := command(name, url)
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go func() {
+			_ = cmd.Wait()
+		}()
+		return nil
+	}
 )
 
 var rootCmd = &cobra.Command{
@@ -57,7 +81,7 @@ var startCmd = &cobra.Command{
 		if err := ensureSelfCapabilities(); err != nil {
 			return err
 		}
-		if err := restoreDumpability(); err != nil {
+		if err := disableDumpability(); err != nil {
 			return err
 		}
 
@@ -96,6 +120,16 @@ var startCmd = &cobra.Command{
 	},
 }
 
+func resolveTrustedBinary(name string) (string, error) {
+	for _, candidate := range trustedBinaryPaths[name] {
+		info, err := statPath(candidate)
+		if err == nil && !info.IsDir() && info.Mode().Perm()&0111 != 0 {
+			return candidate, nil
+		}
+	}
+	return lookPath(name)
+}
+
 func ensureSelfCapabilities() error {
 	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
 		return nil
@@ -121,11 +155,11 @@ func ensureSelfCapabilities() error {
 	fmt.Fprintf(stdout, "narc needs Linux capabilities once for %s\n", exePath)
 	fmt.Fprintf(stdout, "requesting sudo to run: setcap %s %s\n", requiredCaps, exePath)
 
-	setcapPath, err := lookPath("setcap")
+	setcapPath, err := resolveTrustedBinary("setcap")
 	if err != nil {
 		return fmt.Errorf("finding setcap: %w", err)
 	}
-	sudoPath, err := lookPath("sudo")
+	sudoPath, err := resolveTrustedBinary("sudo")
 	if err != nil {
 		return fmt.Errorf("finding sudo: %w", err)
 	}
@@ -143,7 +177,7 @@ func ensureSelfCapabilities() error {
 }
 
 func executableHasRequiredCaps(path string) (bool, error) {
-	getcapPath, err := lookPath("getcap")
+	getcapPath, err := resolveTrustedBinary("getcap")
 	if err != nil {
 		return false, fmt.Errorf("finding getcap: %w", err)
 	}
@@ -156,49 +190,150 @@ func executableHasRequiredCaps(path string) (bool, error) {
 		return false, fmt.Errorf("checking capabilities with getcap: %w", err)
 	}
 
-	caps := strings.TrimSpace(out.String())
-	if caps == "" {
-		return false, nil
-	}
+	return parseGetcapOutput(path, out.String()), nil
+}
 
+func parseGetcapOutput(path, output string) bool {
+	if path == "" {
+		return false
+	}
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimRight(rawLine, " \t\r\n")
+		if line == "" || !strings.HasPrefix(line, path) {
+			continue
+		}
+		rest := line[len(path):]
+		if rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if rest == "" || rest == "=" {
+			continue
+		}
+		// Older libcap getcap formats output as "<path> = <cap-expr>".
+		if strings.HasPrefix(rest, "= ") || strings.HasPrefix(rest, "=\t") {
+			rest = strings.TrimSpace(rest[1:])
+		}
+		if rest == "" {
+			continue
+		}
+		if capExprHasRequiredCaps(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+func capExprHasRequiredCaps(expr string) bool {
 	required := map[string]struct{}{
 		"cap_bpf":       {},
 		"cap_perfmon":   {},
 		"cap_sys_admin": {},
 	}
-	line := caps
-	if fields := strings.Fields(line); len(fields) >= 2 {
-		line = fields[1]
+
+	for _, clause := range strings.Fields(expr) {
+		opIdx := strings.IndexAny(clause, "+=-")
+		if opIdx <= 0 {
+			continue
+		}
+		capList := clause[:opIdx]
+		actions := clause[opIdx:]
+
+		hasE, hasP := parseEffectivePermitted(actions)
+		if !hasE || !hasP {
+			continue
+		}
+
+		for _, capName := range strings.Split(capList, ",") {
+			delete(required, strings.ToLower(strings.TrimSpace(capName)))
+		}
 	}
-	line = strings.TrimSpace(line)
-	line = strings.TrimSuffix(line, "+ep")
-	line = strings.TrimSuffix(line, "=ep")
-	for _, capName := range strings.Split(line, ",") {
-		delete(required, strings.TrimSpace(capName))
+
+	return len(required) == 0
+}
+
+func parseEffectivePermitted(actions string) (bool, bool) {
+	var hasE, hasP bool
+	var op byte
+	for i := 0; i < len(actions); i++ {
+		ch := actions[i]
+		switch ch {
+		case '+', '=', '-':
+			op = ch
+		case 'e':
+			if op == '+' || op == '=' {
+				hasE = true
+			} else if op == '-' {
+				hasE = false
+			}
+		case 'p':
+			if op == '+' || op == '=' {
+				hasP = true
+			} else if op == '-' {
+				hasP = false
+			}
+		case 'i':
+			// Inheritable flag is allowed alongside effective and permitted.
+		default:
+			return false, false
+		}
 	}
-	return len(required) == 0, nil
+	return hasE, hasP
 }
 
 var statusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Show daemon status",
+	Long:  "Show daemon status and the local web UI URL.\n\nSecurity note: the default output includes the #token=... bootstrap fragment, which grants full local control of NARC. Pass --no-token in scripts, logs, or shared terminals.",
 	RunE: func(cmd *cobra.Command, args []string) error {
+		out := cmd.OutOrStdout()
 		dir := resolveConfigDir()
-		token, err := auth.EnsureToken(dir)
+		token, err := auth.ReadToken(dir)
 		if err != nil {
-			fmt.Println("narc is not running (cannot read token)")
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(out, "narc is not running (auth token not found in %s)\n", dir)
+				return nil
+			}
+			fmt.Fprintf(out, "narc is not running (cannot read token: %v)\n", err)
 			return nil
 		}
 
-		req, _ := http.NewRequest("GET", "http://127.0.0.1:8844/api/events", nil)
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := http.DefaultClient.Do(req)
+		port := resolveConfiguredPort(dir)
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		probeURL := fmt.Sprintf("http://127.0.0.1:%d/api/events", port)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 		if err != nil {
-			fmt.Println("narc is not running")
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+
+		resp, err := statusHTTPClient.Do(req)
+		if err != nil {
+			fmt.Fprintln(out, "narc is not running")
 			return nil
 		}
-		resp.Body.Close()
-		fmt.Printf("narc is running on %s\n", auth.BootstrapURL(8844, token))
+		defer func() {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+		}()
+
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			fmt.Fprintf(out, "narc status check unauthorized on port %d (HTTP %d %s); check auth_token\n", port, resp.StatusCode, http.StatusText(resp.StatusCode))
+			return nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			fmt.Fprintf(out, "narc returned unexpected status on port %d (HTTP %d %s)\n", port, resp.StatusCode, http.StatusText(resp.StatusCode))
+			return nil
+		}
+
+		if statusNoToken {
+			fmt.Fprintf(out, "narc is running on http://127.0.0.1:%d\n", port)
+			return nil
+		}
+		fmt.Fprintf(out, "narc is running on %s\n", auth.BootstrapURL(port, token))
 		return nil
 	},
 }
@@ -206,25 +341,28 @@ var statusCmd = &cobra.Command{
 var uiCmd = &cobra.Command{
 	Use:   "ui",
 	Short: "Open the web UI in default browser",
+	Long:  "Open the local web UI in your default browser using the #token=... bootstrap URL.\n\nSecurity note: launching a browser passes the bootstrap URL on the launcher's command line (briefly visible in /proc to same-UID processes). For stronger isolation, run narc as a root-owned service with a root-owned --config-dir.",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		dir := resolveConfigDir()
-		token, err := auth.EnsureToken(dir)
+		token, err := auth.ReadToken(dir)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("auth token not found in %s (start the narc daemon first): %w", dir, err)
+			}
 			return fmt.Errorf("reading auth token: %w", err)
 		}
 
-		url := auth.BootstrapURL(8844, token)
-		var openCmd *exec.Cmd
+		port := resolveConfiguredPort(dir)
+		url := auth.BootstrapURL(port, token)
 		switch runtime.GOOS {
 		case "linux":
-			openCmd = exec.Command("xdg-open", url)
+			return openBrowser("xdg-open", url)
 		case "darwin":
-			openCmd = exec.Command("open", url)
+			return openBrowser("open", url)
 		default:
-			fmt.Printf("Open %s in your browser\n", url)
+			fmt.Fprintf(cmd.OutOrStdout(), "Open %s in your browser\n", url)
 			return nil
 		}
-		return openCmd.Start()
 	},
 }
 
@@ -237,6 +375,22 @@ var stopCmd = &cobra.Command{
 	},
 }
 
+func resolveConfiguredPort(dir string) int {
+	defaultPort := config.Default().Port
+	data, err := os.ReadFile(config.ConfigPath(dir))
+	if err != nil {
+		return defaultPort
+	}
+	var cfg config.Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return defaultPort
+	}
+	if cfg.Port > 0 && cfg.Port <= 65535 {
+		return cfg.Port
+	}
+	return defaultPort
+}
+
 func resolveConfigDir() string {
 	if configDir != "" {
 		return configDir
@@ -247,6 +401,7 @@ func resolveConfigDir() string {
 func init() {
 	rootCmd.PersistentFlags().StringVar(&configDir, "config-dir", "", "config directory (default ~/.config/narc)")
 	startCmd.Flags().StringVar(&verbosity, "verbosity", "INFO", "terminal verbosity (INFO or DEBUG)")
+	statusCmd.Flags().BoolVar(&statusNoToken, "no-token", false, "omit the #token=... fragment from the running URL output")
 	rootCmd.AddCommand(startCmd)
 	rootCmd.AddCommand(statusCmd)
 	rootCmd.AddCommand(uiCmd)

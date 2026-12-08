@@ -1,11 +1,14 @@
 package review
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,10 +57,11 @@ func NewStore(path string) (*Store, error) {
 		}
 		rule.ResourceType = normalized.rtype
 		rule.ResourceValue = normalized.rvalue
+		key := ruleKey(rule.Executable, rule.ResourceType, rule.ResourceValue)
 		if rule.ID == "" {
-			rule.ID = ruleKey(rule.Executable, rule.ResourceType, rule.ResourceValue)
+			rule.ID = key
 		}
-		s.rules[rule.ID] = rule
+		s.rules[key] = rule
 	}
 	return s, nil
 }
@@ -83,8 +87,9 @@ func (s *Store) AddExact(executable, resourceType, resourceValue string) (Silenc
 		ResourceValue: normalized.rvalue,
 		CreatedAt:     time.Now(),
 	}
-	s.rules[rule.ID] = rule
+	s.rules[key] = rule
 	if err := s.saveLocked(); err != nil {
+		delete(s.rules, key)
 		return SilenceRule{}, err
 	}
 	return rule, nil
@@ -113,15 +118,33 @@ func (s *Store) Remove(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if _, ok := s.rules[id]; !ok {
+	targetKey := ""
+	var prev SilenceRule
+	if r, ok := s.rules[id]; ok {
+		targetKey = id
+		prev = r
+	} else {
+		for k, r := range s.rules {
+			if r.ID == id {
+				targetKey = k
+				prev = r
+				break
+			}
+		}
+	}
+	if targetKey == "" {
 		return errors.New("silence rule not found: " + id)
 	}
-	delete(s.rules, id)
-	return s.saveLocked()
+	delete(s.rules, targetKey)
+	if err := s.saveLocked(); err != nil {
+		s.rules[targetKey] = prev
+		return err
+	}
+	return nil
 }
 
 func (s *Store) saveLocked() error {
-	if err := userctx.EnsureDirOwned(filepathDir(s.path), 0755); err != nil {
+	if err := userctx.EnsureDirOwned(filepath.Dir(s.path), 0700); err != nil {
 		return err
 	}
 
@@ -131,7 +154,7 @@ func (s *Store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return userctx.WriteFileOwned(s.path, data, 0644)
+	return userctx.WriteFileOwnedAtomic(s.path, data, 0600, ".event-silences-*.tmp")
 }
 
 func (s *Store) sortedRulesLocked() []SilenceRule {
@@ -178,7 +201,9 @@ func normalizeResource(resourceType, resourceValue string) (normalizedRes, bool)
 }
 
 func ruleKey(executable, resourceType, resourceValue string) string {
-	return executable + "|" + resourceType + "|" + resourceValue
+	encoded, _ := json.Marshal([3]string{executable, resourceType, resourceValue})
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
 }
 
 func normalizeNetworkResource(value string) (string, bool) {
@@ -187,23 +212,20 @@ func normalizeNetworkResource(value string) (string, bool) {
 		return "", false
 	}
 	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
+	if err != nil || port == 0 {
 		return "", false
 	}
-	if strings.TrimSpace(host) == "" {
+	host = strings.TrimSpace(host)
+	if host == "" {
 		return "", false
 	}
-	return fmt.Sprintf("%s:%d", strings.TrimSuffix(strings.ToLower(host), "."), port), true
-}
-
-func filepathDir(path string) string {
-	for i := len(path) - 1; i >= 0; i-- {
-		if path[i] == '/' {
-			if i == 0 {
-				return "/"
-			}
-			return path[:i]
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
+	} else {
+		host = strings.TrimSuffix(strings.ToLower(host), ".")
+		if host == "" {
+			return "", false
 		}
 	}
-	return "."
+	return net.JoinHostPort(host, strconv.FormatUint(port, 10)), true
 }

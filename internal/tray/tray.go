@@ -134,14 +134,24 @@ func updateLoop(ctx context.Context, cfg Config, statusItem *systray.MenuItem, i
 		changeCh = cfg.Source.Subscribe()
 	}
 
+	runUpdateLoop(ctx, changeCh, func() {
+		update(cfg, statusItem, items, pauseItem)
+	})
+}
+
+func runUpdateLoop(ctx context.Context, changeCh <-chan struct{}, onUpdate func()) {
 	// Run once immediately, then on each change signal.
-	update(cfg, statusItem, items, pauseItem)
+	onUpdate()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-changeCh:
-			update(cfg, statusItem, items, pauseItem)
+		case _, ok := <-changeCh:
+			if !ok {
+				changeCh = nil
+				continue
+			}
+			onUpdate()
 		}
 	}
 }
@@ -226,9 +236,16 @@ func eventSummary(e events.Event) string {
 }
 
 func truncatePath(p string, home string) string {
-	// Replace home directory prefix with ~.
-	if home != "" && strings.HasPrefix(p, home) {
-		p = "~" + p[len(home):]
+	// Replace home directory prefix with ~, respecting path boundaries.
+	if home != "" {
+		cleanHome := strings.TrimRight(home, "/")
+		if cleanHome != "" {
+			if p == cleanHome {
+				p = "~"
+			} else if strings.HasPrefix(p, cleanHome+"/") {
+				p = "~" + p[len(cleanHome):]
+			}
+		}
 	}
 
 	if len(p) <= maxPathDisplay {
