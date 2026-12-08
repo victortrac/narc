@@ -1,11 +1,15 @@
 package api
 
 import (
+	"compress/gzip"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/victortrac/narc/internal/auth"
@@ -23,7 +27,15 @@ const (
 	serverWriteTimeout      = 30 * time.Second
 	serverIdleTimeout       = 60 * time.Second
 	serverShutdownTimeout   = 5 * time.Second
+
+	gzipMinSize = 1024
 )
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		return gzip.NewWriter(io.Discard)
+	},
+}
 
 // Server is the HTTP API server for the NARC daemon.
 type Server struct {
@@ -45,12 +57,19 @@ type settingsSnapshot struct {
 // NewServer creates a new Server with the given dependencies.
 func NewServer(store *watchlist.Store, silenceStore *review.Store, processor *events.Processor, token string, port int, configDir string, onRuleApply RuleAppliedFunc, onWatchlistUpdate WatchlistUpdatedFunc, onTaintSnapshot TaintSnapshotFunc, onEventUpdated EventUpdatedFunc, enforcementPaused EnforcementPausedFunc, onEnforcementUpdate EnforcementUpdateFunc) *Server {
 	hub := NewHub()
+	var handlers *Handlers
 	originalWatchlistUpdate := onWatchlistUpdate
 	onWatchlistUpdate = func(w watchlist.Watchlist) error {
 		if originalWatchlistUpdate != nil {
 			if err := originalWatchlistUpdate(w); err != nil {
 				return err
 			}
+		}
+		if handlers != nil && handlers.suppressWatchlistBroadcast.Load() {
+			return nil
+		}
+		if hub.ClientCount() == 0 {
+			return nil
 		}
 		payload, err := settingsPayload(store, enforcementPaused)
 		if err != nil {
@@ -64,7 +83,13 @@ func NewServer(store *watchlist.Store, silenceStore *review.Store, processor *ev
 			hub.BroadcastTyped("event_update", e)
 		}
 	}
-	handlers := NewHandlers(store, silenceStore, processor, configDir, onRuleApply, onWatchlistUpdate, onTaintSnapshot, onEventUpdated, enforcementPaused, onEnforcementUpdate)
+	handlers = NewHandlers(store, silenceStore, processor, configDir, onRuleApply, onWatchlistUpdate, onTaintSnapshot, onEventUpdated, enforcementPaused, onEnforcementUpdate)
+	handlers.broadcastSettings = func(snapshot settingsSnapshot) {
+		if hub.ClientCount() == 0 {
+			return
+		}
+		hub.BroadcastTyped("settings_update", snapshot)
+	}
 
 	return &Server{
 		store:     store,
@@ -111,6 +136,10 @@ func (s *Server) Handler() http.Handler {
 		method := r.Method
 
 		switch {
+		case path == "/api/health" && method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+
 		case path == "/api/muted-alerts" && method == http.MethodGet:
 			s.handlers.ListMutedAlerts(w, r)
 
@@ -172,40 +201,49 @@ func (s *Server) Handler() http.Handler {
 		case strings.HasPrefix(path, "/api/watchlist/rules/") && method == http.MethodDelete:
 			ruleID := strings.TrimPrefix(path, "/api/watchlist/rules/")
 			s.handlers.RemoveRule(w, r, ruleID)
-		// Reorder rules (must come before generic rules POST)
-		case matchWatchlistRulesReorderPath(path) && method == http.MethodPut:
-			section, entryID := parseWatchlistRulesPath(strings.TrimSuffix(path, "/reorder"))
-			s.handlers.ReorderRules(w, r, section, entryID)
 		// Entry + rules (must come after /rules/ routes)
-		case matchWatchlistRulesPath(path) && method == http.MethodPost:
-			section, entryID := parseWatchlistRulesPath(path)
-			s.handlers.AddRule(w, r, section, entryID)
-		case strings.HasPrefix(path, "/api/watchlist/") && method == http.MethodPost:
-			section := strings.TrimPrefix(path, "/api/watchlist/")
-			s.handlers.AddWatchlistEntry(w, r, section)
-		case strings.HasPrefix(path, "/api/watchlist/") && method == http.MethodDelete:
-			parts := strings.SplitN(strings.TrimPrefix(path, "/api/watchlist/"), "/", 2)
-			if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
-				http.Error(w, "invalid watchlist entry path", http.StatusBadRequest)
-				return
+		case strings.HasPrefix(path, "/api/watchlist/"):
+			switch method {
+			case http.MethodPut:
+				if section, entryID, ok := parseWatchlistRulesReorderPath(path); ok {
+					s.handlers.ReorderRules(w, r, section, entryID)
+					return
+				}
+				http.NotFound(w, r)
+			case http.MethodPost:
+				if section, entryID, ok := parseWatchlistRulesPath(path); ok {
+					s.handlers.AddRule(w, r, section, entryID)
+					return
+				}
+				section := strings.TrimPrefix(path, "/api/watchlist/")
+				s.handlers.AddWatchlistEntry(w, r, section)
+			case http.MethodDelete:
+				section, entryID, ok := strings.Cut(strings.TrimPrefix(path, "/api/watchlist/"), "/")
+				if !ok || strings.TrimSpace(section) == "" || strings.TrimSpace(entryID) == "" {
+					http.Error(w, "invalid watchlist entry path", http.StatusBadRequest)
+					return
+				}
+				s.handlers.RemoveWatchlistEntry(w, r, section, entryID)
+			default:
+				http.NotFound(w, r)
 			}
-			s.handlers.RemoveWatchlistEntry(w, r, parts[0], parts[1])
 
 		default:
 			http.NotFound(w, r)
 		}
 	})
 
-	mux.Handle("/api/muted-alerts", authMiddleware(apiHandler))
-	mux.Handle("/api/muted-alerts/", authMiddleware(apiHandler))
-	mux.Handle("/api/events", authMiddleware(apiHandler))
-	mux.Handle("/api/events/", authMiddleware(apiHandler))
-	mux.Handle("/api/taint", authMiddleware(apiHandler))
-	mux.Handle("/api/taint/", authMiddleware(apiHandler))
-	mux.Handle("/api/prompts", authMiddleware(apiHandler))
-	mux.Handle("/api/prompts/", authMiddleware(apiHandler))
-	mux.Handle("/api/settings", authMiddleware(apiHandler))
-	mux.Handle("/api/watchlist/", authMiddleware(apiHandler))
+	authedAPI := authMiddleware(apiHandler)
+	mux.Handle("/api/health", authedAPI)
+	mux.Handle("/api/muted-alerts", authedAPI)
+	mux.Handle("/api/events", authedAPI)
+	mux.Handle("/api/events/", authedAPI)
+	mux.Handle("/api/taint", authedAPI)
+	mux.Handle("/api/taint/", authedAPI)
+	mux.Handle("/api/prompts", authedAPI)
+	mux.Handle("/api/prompts/", authedAPI)
+	mux.Handle("/api/settings", authedAPI)
+	mux.Handle("/api/watchlist/", authedAPI)
 
 	// Static files (no auth) — serve from root so index.html can use
 	// relative paths like "style.css" and "app.js".
@@ -216,7 +254,7 @@ func (s *Server) Handler() http.Handler {
 		fileServer.ServeHTTP(w, r)
 	}))
 
-	return securityHeadersMiddleware(loopbackHostMiddleware(mux))
+	return securityHeadersMiddleware(loopbackHostMiddleware(gzipMiddleware(mux)))
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {
@@ -239,24 +277,216 @@ func loopbackHostMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func matchWatchlistRulesReorderPath(path string) bool {
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	buf         []byte
+	gz          *gzip.Writer
+	statusCode  int
+	wroteHeader bool
+	decided     bool
+	compressing bool
+}
+
+func (w *gzipResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.statusCode = code
+	w.wroteHeader = true
+	if code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200) {
+		w.decided = true
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (w *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.statusCode = http.StatusOK
+		w.wroteHeader = true
+	}
+	if w.decided {
+		if w.compressing {
+			return w.gz.Write(p)
+		}
+		return w.ResponseWriter.Write(p)
+	}
+	if w.Header().Get("Content-Encoding") != "" {
+		w.decided = true
+		w.ResponseWriter.WriteHeader(w.statusCode)
+		if len(w.buf) > 0 {
+			if _, err := w.ResponseWriter.Write(w.buf); err != nil {
+				w.buf = nil
+				return 0, err
+			}
+			w.buf = nil
+		}
+		return w.ResponseWriter.Write(p)
+	}
+
+	w.buf = append(w.buf, p...)
+	if len(w.buf) <= gzipMinSize {
+		return len(p), nil
+	}
+
+	ct := w.Header().Get("Content-Type")
+	if ct == "" {
+		ct = http.DetectContentType(w.buf)
+		w.Header().Set("Content-Type", ct)
+	}
+	w.decided = true
+	if !isCompressibleContentType(ct) {
+		w.ResponseWriter.WriteHeader(w.statusCode)
+		_, err := w.ResponseWriter.Write(w.buf)
+		w.buf = nil
+		if err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+
+	w.compressing = true
+	w.Header().Del("Content-Length")
+	w.Header().Set("Content-Encoding", "gzip")
+	addVaryHeader(w.Header(), "Accept-Encoding")
+	w.ResponseWriter.WriteHeader(w.statusCode)
+
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(w.ResponseWriter)
+	w.gz = gz
+
+	_, err := w.gz.Write(w.buf)
+	w.buf = nil
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w *gzipResponseWriter) Flush() {
+	if w.compressing && w.gz != nil {
+		_ = w.gz.Flush()
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *gzipResponseWriter) close() {
+	if w.compressing && w.gz != nil {
+		_ = w.gz.Close()
+		w.gz.Reset(io.Discard)
+		gzipWriterPool.Put(w.gz)
+		w.gz = nil
+		return
+	}
+	if !w.decided && (w.wroteHeader || len(w.buf) > 0) {
+		if !w.wroteHeader {
+			w.statusCode = http.StatusOK
+		}
+		w.ResponseWriter.WriteHeader(w.statusCode)
+		if len(w.buf) > 0 {
+			_, _ = w.ResponseWriter.Write(w.buf)
+			w.buf = nil
+		}
+	}
+}
+
+func gzipMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead ||
+			r.URL.Path == "/api/events/ws" ||
+			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+			r.Header.Get("Range") != "" ||
+			!acceptsGzip(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		grw := &gzipResponseWriter{ResponseWriter: w}
+		defer grw.close()
+		next.ServeHTTP(grw, r)
+	})
+}
+
+func acceptsGzip(r *http.Request) bool {
+	ae := r.Header.Get("Accept-Encoding")
+	if ae == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(ae, ",") {
+		coding, params, _ := strings.Cut(strings.TrimSpace(part), ";")
+		if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+			continue
+		}
+		q := 1.0
+		for param := range strings.SplitSeq(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+					q = parsed
+				}
+			}
+		}
+		return q > 0
+	}
+	return false
+}
+
+func isCompressibleContentType(ct string) bool {
+	mediaType, _, _ := strings.Cut(ct, ";")
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	return mediaType == "application/json" ||
+		mediaType == "application/javascript" ||
+		mediaType == "image/svg+xml" ||
+		strings.HasPrefix(mediaType, "text/")
+}
+
+func addVaryHeader(h http.Header, value string) {
+	for _, existing := range h.Values("Vary") {
+		for token := range strings.SplitSeq(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), value) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", value)
+}
+
+func parseWatchlistRulesReorderPath(path string) (section, entryID string, ok bool) {
 	// matches /api/watchlist/{section}/{entryId}/rules/reorder
-	trimmed := strings.TrimPrefix(path, "/api/watchlist/")
-	parts := strings.Split(trimmed, "/")
-	return len(parts) == 4 && parts[2] == "rules" && parts[3] == "reorder"
+	trimmed, hasPrefix := strings.CutPrefix(path, "/api/watchlist/")
+	if !hasPrefix {
+		return "", "", false
+	}
+	rest, hasSuffix := strings.CutSuffix(trimmed, "/rules/reorder")
+	if !hasSuffix {
+		return "", "", false
+	}
+	section, entryID, ok = strings.Cut(rest, "/")
+	if !ok || strings.Contains(entryID, "/") {
+		return "", "", false
+	}
+	return section, entryID, true
 }
 
-func matchWatchlistRulesPath(path string) bool {
+func parseWatchlistRulesPath(path string) (section, entryID string, ok bool) {
 	// matches /api/watchlist/{section}/{entryId}/rules
-	trimmed := strings.TrimPrefix(path, "/api/watchlist/")
-	parts := strings.Split(trimmed, "/")
-	return len(parts) == 3 && parts[2] == "rules"
-}
-
-func parseWatchlistRulesPath(path string) (section, entryID string) {
-	trimmed := strings.TrimPrefix(path, "/api/watchlist/")
-	parts := strings.Split(trimmed, "/")
-	return parts[0], parts[1]
+	trimmed, hasPrefix := strings.CutPrefix(path, "/api/watchlist/")
+	if !hasPrefix {
+		return "", "", false
+	}
+	rest, hasSuffix := strings.CutSuffix(trimmed, "/rules")
+	if !hasSuffix {
+		return "", "", false
+	}
+	section, entryID, ok = strings.Cut(rest, "/")
+	if !ok || strings.Contains(entryID, "/") {
+		return "", "", false
+	}
+	return section, entryID, true
 }
 
 // Hub returns the WebSocket hub.
@@ -273,6 +503,12 @@ func (s *Server) SetTaintActions(untaintProcess func(pid uint32) (bool, error), 
 }
 
 func (s *Server) BroadcastSettings() error {
+	if s.handlers != nil {
+		s.handlers.settingsBroadcasts.Add(1)
+	}
+	if s.hub.ClientCount() == 0 {
+		return nil
+	}
 	payload, err := settingsPayload(s.store, s.handlers.enforcementPaused)
 	if err != nil {
 		return err

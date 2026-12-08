@@ -303,17 +303,30 @@ var statusCmd = &cobra.Command{
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		probeURL := fmt.Sprintf("http://127.0.0.1:%d/api/events", port)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
-		if err != nil {
-			return err
+		probe := func(path string) (*http.Response, error) {
+			probeURL := fmt.Sprintf("http://127.0.0.1:%d%s", port, path)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			return statusHTTPClient.Do(req)
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
 
-		resp, err := statusHTTPClient.Do(req)
+		resp, err := probe("/api/health")
 		if err != nil {
 			fmt.Fprintln(out, "narc is not running")
 			return nil
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+
+			resp, err = probe("/api/events?limit=1")
+			if err != nil {
+				fmt.Fprintln(out, "narc is not running")
+				return nil
+			}
 		}
 		defer func() {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

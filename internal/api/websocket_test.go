@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,6 +188,26 @@ func TestHubClientCount(t *testing.T) {
 	hub := NewHub()
 	if hub.ClientCount() != 0 {
 		t.Errorf("expected 0 clients initially, got %d", hub.ClientCount())
+	}
+}
+
+type countingMarshaler struct {
+	calls atomic.Int64
+}
+
+func (c *countingMarshaler) MarshalJSON() ([]byte, error) {
+	c.calls.Add(1)
+	return []byte(`{"ok":true}`), nil
+}
+
+func TestHubBroadcastSkipsMarshalWhenNoClients(t *testing.T) {
+	hub := NewHub()
+	payload := &countingMarshaler{}
+	hub.Broadcast(payload)
+	hub.BroadcastTyped("event", payload)
+
+	if got := payload.calls.Load(); got != 0 {
+		t.Fatalf("MarshalJSON called %d times with 0 connected clients, want 0", got)
 	}
 }
 

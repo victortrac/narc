@@ -183,11 +183,47 @@ func TestStatusCmdCustomPortSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("status error: %v", err)
 	}
-	if gotPath != "/api/events" {
-		t.Fatalf("probe path = %q, want /api/events", gotPath)
+	if gotPath != "/api/health" {
+		t.Fatalf("probe path = %q, want /api/health", gotPath)
 	}
 	if gotAuth != "Bearer "+token {
 		t.Fatalf("Authorization = %q, want %q", gotAuth, "Bearer "+token)
+	}
+	wantURL := fmt.Sprintf("http://127.0.0.1:%d#token=%s", port, token)
+	if !strings.Contains(out, wantURL) {
+		t.Fatalf("expected output to contain %q, got %q", wantURL, out)
+	}
+}
+
+func TestStatusCmdFallsBackToEventsLimit1On404(t *testing.T) {
+	const token = "secret-cli-token"
+	var paths []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.RequestURI())
+		if r.URL.Path == "/api/health" {
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	port := serverPort(t, srv.URL)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "auth_token"), []byte(token+"\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(auth_token) error: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(fmt.Sprintf("port: %d\n", port)), 0644); err != nil {
+		t.Fatalf("WriteFile(config.yaml) error: %v", err)
+	}
+
+	out, err := runCLI(t, "--config-dir", dir, "status")
+	if err != nil {
+		t.Fatalf("status error: %v", err)
+	}
+	if len(paths) != 2 || paths[0] != "/api/health" || paths[1] != "/api/events?limit=1" {
+		t.Fatalf("probe paths = %v, want [/api/health /api/events?limit=1]", paths)
 	}
 	wantURL := fmt.Sprintf("http://127.0.0.1:%d#token=%s", port, token)
 	if !strings.Contains(out, wantURL) {

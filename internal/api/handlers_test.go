@@ -322,6 +322,65 @@ func TestListEvents(t *testing.T) {
 	}
 }
 
+func TestListEventsLimitQueryParam(t *testing.T) {
+	srv := setupTestServer(t)
+	for i := 1; i <= 5; i++ {
+		srv.processor.RecordEvent(events.Event{
+			ID:       fmt.Sprintf("evt-%d", i),
+			Type:     events.FileAccess,
+			FilePath: fmt.Sprintf("/tmp/file-%d", i),
+			Decision: "allowed",
+		})
+	}
+	handler := srv.Handler()
+
+	t.Run("limit returns most recent N events in order", func(t *testing.T) {
+		req := newTestRequest(http.MethodGet, "/api/events?limit=2", nil)
+		req.Header.Set("Authorization", authHeader())
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		var evts []events.Event
+		if err := json.Unmarshal(w.Body.Bytes(), &evts); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(evts) != 2 || evts[0].FilePath != "/tmp/file-4" || evts[1].FilePath != "/tmp/file-5" {
+			t.Fatalf("got events %+v, want [/tmp/file-4, /tmp/file-5]", evts)
+		}
+	})
+
+	t.Run("limit=0 returns empty array", func(t *testing.T) {
+		req := newTestRequest(http.MethodGet, "/api/events?limit=0", nil)
+		req.Header.Set("Authorization", authHeader())
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", w.Code)
+		}
+		var evts []events.Event
+		if err := json.Unmarshal(w.Body.Bytes(), &evts); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if len(evts) != 0 {
+			t.Fatalf("got %d events, want 0", len(evts))
+		}
+	})
+
+	t.Run("invalid limit returns 400", func(t *testing.T) {
+		for _, q := range []string{"-1", "abc"} {
+			req := newTestRequest(http.MethodGet, "/api/events?limit="+q, nil)
+			req.Header.Set("Authorization", authHeader())
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("limit=%s status = %d, want 400", q, w.Code)
+			}
+		}
+	})
+}
+
 func TestListTaint(t *testing.T) {
 	snapshot := func() taint.State {
 		return taint.State{

@@ -10,13 +10,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 var upgrader = websocket.Upgrader{
-	CheckOrigin: allowWebSocketOrigin,
+	CheckOrigin:     allowWebSocketOrigin,
+	WriteBufferPool: &sync.Pool{},
 }
 
 const (
@@ -52,8 +54,9 @@ func (c *wsClient) close() {
 
 // Hub manages a set of active WebSocket connections and broadcasts messages to them.
 type Hub struct {
-	mu      sync.Mutex
-	clients map[*wsClient]struct{}
+	mu          sync.Mutex
+	clients     map[*wsClient]struct{}
+	clientCount atomic.Int64
 }
 
 // NewHub creates and returns a new Hub.
@@ -255,6 +258,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request, validToken string
 
 	h.mu.Lock()
 	h.clients[client] = struct{}{}
+	h.clientCount.Store(int64(len(h.clients)))
 	h.mu.Unlock()
 
 	go h.writePump(client)
@@ -264,6 +268,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request, validToken string
 func (h *Hub) removeClient(c *wsClient) {
 	h.mu.Lock()
 	delete(h.clients, c)
+	h.clientCount.Store(int64(len(h.clients)))
 	h.mu.Unlock()
 }
 
@@ -302,7 +307,17 @@ func (h *Hub) writePump(c *wsClient) {
 		select {
 		case <-c.done:
 			return
+		default:
+		}
+		select {
+		case <-c.done:
+			return
 		case data := <-c.send:
+			select {
+			case <-c.done:
+				return
+			default:
+			}
 			if err := c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
 				log.Printf("hub broadcast write deadline error, removing client: %v", err)
 				return
@@ -312,6 +327,11 @@ func (h *Hub) writePump(c *wsClient) {
 				return
 			}
 		case <-ticker.C:
+			select {
+			case <-c.done:
+				return
+			default:
+			}
 			if err := c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
 				return
 			}
@@ -338,6 +358,10 @@ func (h *Hub) BroadcastTyped(msgType string, data any) {
 // hub lock across network I/O. Slow clients whose send buffers are full are
 // evicted and closed asynchronously.
 func (h *Hub) Broadcast(msg any) {
+	if h.ClientCount() == 0 {
+		return
+	}
+
 	data, err := json.Marshal(msg)
 	if err != nil {
 		log.Printf("hub broadcast marshal error: %v", err)
@@ -354,6 +378,9 @@ func (h *Hub) Broadcast(msg any) {
 			slow = append(slow, client)
 		}
 	}
+	if len(slow) > 0 {
+		h.clientCount.Store(int64(len(h.clients)))
+	}
 	h.mu.Unlock()
 
 	for _, client := range slow {
@@ -364,7 +391,5 @@ func (h *Hub) Broadcast(msg any) {
 
 // ClientCount returns the number of currently connected WebSocket clients.
 func (h *Hub) ClientCount() int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return len(h.clients)
+	return int(h.clientCount.Load())
 }

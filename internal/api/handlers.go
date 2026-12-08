@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -53,21 +55,24 @@ type EnforcementUpdateFunc func(paused bool) error
 
 // Handlers holds the dependencies for all REST endpoint handlers.
 type Handlers struct {
-	store               *watchlist.Store
-	silenceStore        *review.Store
-	processor           *events.Processor
-	configDir           string
-	settingsMu          sync.Mutex
-	promptMu            sync.Mutex
-	onRuleApply         RuleAppliedFunc
-	onWatchlistUpdate   WatchlistUpdatedFunc
-	onTaintSnapshot     TaintSnapshotFunc
-	onEventUpdated      EventUpdatedFunc
-	enforcementPaused   EnforcementPausedFunc
-	onEnforcement       EnforcementUpdateFunc
-	onUntaintProcess    func(pid uint32) (bool, error)
-	onRemoveDerivedFile func(path string) (bool, error)
-	onClearTaint        func() error
+	store                      *watchlist.Store
+	silenceStore               *review.Store
+	processor                  *events.Processor
+	configDir                  string
+	settingsMu                 sync.Mutex
+	promptMu                   sync.Mutex
+	onRuleApply                RuleAppliedFunc
+	onWatchlistUpdate          WatchlistUpdatedFunc
+	onTaintSnapshot            TaintSnapshotFunc
+	onEventUpdated             EventUpdatedFunc
+	enforcementPaused          EnforcementPausedFunc
+	onEnforcement              EnforcementUpdateFunc
+	onUntaintProcess           func(pid uint32) (bool, error)
+	onRemoveDerivedFile        func(path string) (bool, error)
+	onClearTaint               func() error
+	suppressWatchlistBroadcast atomic.Bool
+	settingsBroadcasts         atomic.Uint64
+	broadcastSettings          func(settingsSnapshot)
 }
 
 // NewHandlers creates a new Handlers with the given dependencies.
@@ -299,6 +304,37 @@ func (h *Handlers) AddRule(w http.ResponseWriter, r *http.Request, section, entr
 	json.NewEncoder(w).Encode(created)
 }
 
+type optionalTime struct {
+	set   bool
+	value *time.Time
+}
+
+func (o *optionalTime) UnmarshalJSON(data []byte) error {
+	o.set = true
+	if string(bytes.TrimSpace(data)) == "null" {
+		o.value = nil
+		return nil
+	}
+	var t time.Time
+	if err := json.Unmarshal(data, &t); err != nil {
+		return err
+	}
+	o.value = &t
+	return nil
+}
+
+type updateRuleRequest struct {
+	ID         string       `json:"id,omitempty"`
+	Executable string       `json:"executable,omitempty"`
+	Resource   string       `json:"resource,omitempty"`
+	Type       string       `json:"type,omitempty"`
+	Decision   string       `json:"decision"`
+	NoTaint    bool         `json:"no_taint,omitempty"`
+	Order      *int         `json:"order,omitempty"`
+	Enabled    *bool        `json:"enabled,omitempty"`
+	Expires    optionalTime `json:"expires,omitempty"`
+}
+
 // UpdateRule handles PUT /api/watchlist/rules/{ruleID}.
 func (h *Handlers) UpdateRule(w http.ResponseWriter, r *http.Request, ruleID string) {
 	if !isValidWatchlistID(ruleID) {
@@ -306,20 +342,8 @@ func (h *Handlers) UpdateRule(w http.ResponseWriter, r *http.Request, ruleID str
 		return
 	}
 
-	data, ok := readLimitedBody(w, r, maxJSONBodyBytes)
-	if !ok {
-		return
-	}
-
-	var rule watchlist.Rule
-	if err := json.Unmarshal(data, &rule); err != nil {
-		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	var rawFields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &rawFields); err != nil {
-		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+	var req updateRuleRequest
+	if !decodeJSONBody(w, r, maxJSONBodyBytes, &req) {
 		return
 	}
 
@@ -329,11 +353,22 @@ func (h *Handlers) UpdateRule(w http.ResponseWriter, r *http.Request, ruleID str
 		return
 	}
 
-	if _, hasOrder := rawFields["order"]; !hasOrder {
-		rule.Order = existing.Order
+	rule := watchlist.Rule{
+		ID:         req.ID,
+		Executable: req.Executable,
+		Resource:   req.Resource,
+		Type:       req.Type,
+		Decision:   req.Decision,
+		NoTaint:    req.NoTaint,
+		Order:      existing.Order,
+		Enabled:    req.Enabled,
+		Expires:    existing.Expires,
 	}
-	if _, hasExpires := rawFields["expires"]; !hasExpires {
-		rule.Expires = existing.Expires
+	if req.Order != nil {
+		rule.Order = *req.Order
+	}
+	if req.Expires.set {
+		rule.Expires = req.Expires.value
 	}
 
 	if err := validateRuleForSection(section, rule); err != nil {
@@ -436,12 +471,32 @@ func (h *Handlers) DeleteMutedAlert(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-// ListEvents handles GET /api/events and returns all logged events as a JSON array.
+// ListEvents handles GET /api/events and returns logged events as a JSON array.
+// Supports an optional ?limit=N query parameter to return only the N most recent events.
 func (h *Handlers) ListEvents(w http.ResponseWriter, r *http.Request) {
-	evts := h.processor.Events()
-	if evts == nil {
-		evts = []events.Event{}
+	limit := -1
+	if limitStr := strings.TrimSpace(r.URL.Query().Get("limit")); limitStr != "" {
+		parsed, err := strconv.Atoi(limitStr)
+		if err != nil || parsed < 0 {
+			http.Error(w, "invalid limit parameter", http.StatusBadRequest)
+			return
+		}
+		limit = parsed
 	}
+
+	var evts []events.Event
+	if limit == 0 {
+		evts = []events.Event{}
+	} else {
+		evts = h.processor.Events()
+		if limit > 0 && len(evts) > limit {
+			evts = evts[len(evts)-limit:]
+		}
+		if evts == nil {
+			evts = []events.Event{}
+		}
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(evts)
 }
@@ -543,18 +598,15 @@ func (h *Handlers) SilenceEvent(w http.ResponseWriter, r *http.Request) {
 
 // ListTaint handles GET /api/taint and returns the current taint state.
 func (h *Handlers) ListTaint(w http.ResponseWriter, r *http.Request) {
-	state := taint.State{
-		LiveProcesses: make(map[uint32]taint.LiveProcess),
-		DerivedFiles:  make(map[string]taint.DerivedFile),
-	}
+	var state taint.State
 	if h.onTaintSnapshot != nil {
 		state = h.onTaintSnapshot()
-		if state.LiveProcesses == nil {
-			state.LiveProcesses = make(map[uint32]taint.LiveProcess)
-		}
-		if state.DerivedFiles == nil {
-			state.DerivedFiles = make(map[string]taint.DerivedFile)
-		}
+	}
+	if state.LiveProcesses == nil {
+		state.LiveProcesses = make(map[uint32]taint.LiveProcess)
+	}
+	if state.DerivedFiles == nil {
+		state.DerivedFiles = make(map[string]taint.DerivedFile)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(state)
@@ -692,11 +744,7 @@ func (h *Handlers) ListSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(struct {
-		Watchlist         watchlist.Watchlist `json:"watchlist"`
-		WatchlistText     string              `json:"watchlist_text"`
-		EnforcementPaused bool                `json:"enforcement_paused"`
-	}{
+	json.NewEncoder(w).Encode(settingsSnapshot{
 		Watchlist:         wl,
 		WatchlistText:     watchlistText,
 		EnforcementPaused: h.enforcementPaused != nil && h.enforcementPaused(),
@@ -717,38 +765,56 @@ func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	h.settingsMu.Lock()
 	defer h.settingsMu.Unlock()
 
-	previous := h.store.Get()
-	modifiedWatchlist := false
-
-	if body.WatchlistText != nil {
-		if err := h.store.SaveText(*body.WatchlistText); err != nil {
-			http.Error(w, "invalid watchlist YAML: "+err.Error(), http.StatusBadRequest)
-			return
+	var previous watchlist.Watchlist
+	modifiedWatchlist := body.WatchlistText != nil || body.Watchlist != nil
+	if modifiedWatchlist {
+		previous = h.store.Get()
+		if body.WatchlistText != nil {
+			if err := h.store.SaveText(*body.WatchlistText); err != nil {
+				http.Error(w, "invalid watchlist YAML: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+		} else {
+			if err := h.store.Save(*body.Watchlist); err != nil {
+				http.Error(w, "failed to save watchlist: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
 		}
-		modifiedWatchlist = true
-	} else if body.Watchlist != nil {
-		if err := h.store.Save(*body.Watchlist); err != nil {
-			http.Error(w, "failed to save watchlist: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		modifiedWatchlist = true
 	}
 
 	next := h.store.Get()
+	updatingEnforcement := body.EnforcementPaused != nil && h.onEnforcement != nil
+	deferBroadcast := modifiedWatchlist && updatingEnforcement
 
 	if modifiedWatchlist && h.onWatchlistUpdate != nil {
-		if err := h.onWatchlistUpdate(next); err != nil {
+		if deferBroadcast {
+			h.suppressWatchlistBroadcast.Store(true)
+		}
+		err := h.onWatchlistUpdate(next)
+		if err != nil {
 			_ = h.store.Save(previous)
 			_ = h.onWatchlistUpdate(previous)
+			if deferBroadcast {
+				h.suppressWatchlistBroadcast.Store(false)
+			}
 			http.Error(w, "failed to reload watchlist: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		if deferBroadcast {
+			h.suppressWatchlistBroadcast.Store(false)
+		}
 	}
-	if body.EnforcementPaused != nil && h.onEnforcement != nil {
+
+	beforeBroadcasts := h.settingsBroadcasts.Load()
+	if updatingEnforcement {
 		if err := h.onEnforcement(*body.EnforcementPaused); err != nil {
 			if modifiedWatchlist {
 				_ = h.store.Save(previous)
-				_ = h.onWatchlistUpdate(previous)
+				if h.onWatchlistUpdate != nil {
+					h.suppressWatchlistBroadcast.Store(true)
+					_ = h.onWatchlistUpdate(previous)
+					h.suppressWatchlistBroadcast.Store(false)
+				}
 			}
 			http.Error(w, "failed to update enforcement state: "+err.Error(), http.StatusInternalServerError)
 			return
@@ -761,16 +827,17 @@ func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(struct {
-		Watchlist         watchlist.Watchlist `json:"watchlist"`
-		WatchlistText     string              `json:"watchlist_text"`
-		EnforcementPaused bool                `json:"enforcement_paused"`
-	}{
+	snapshot := settingsSnapshot{
 		Watchlist:         next,
 		WatchlistText:     watchlistText,
 		EnforcementPaused: h.enforcementPaused != nil && h.enforcementPaused(),
-	})
+	}
+	if deferBroadcast && h.settingsBroadcasts.Load() == beforeBroadcasts && h.broadcastSettings != nil {
+		h.broadcastSettings(snapshot)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(snapshot)
 }
 
 // RespondToPrompt handles POST /api/prompts/{id}/respond.
@@ -894,15 +961,11 @@ func resourceInfoForEvent(e events.Event) (section, path, destination string) {
 	return "files", e.FilePath, ""
 }
 
-func (h *Handlers) effectiveWatchlist() watchlist.Watchlist {
-	return h.store.Get()
-}
-
 func (h *Handlers) reloadEffectiveWatchlistState() error {
 	if h.onWatchlistUpdate == nil {
 		return nil
 	}
-	return h.onWatchlistUpdate(h.effectiveWatchlist())
+	return h.onWatchlistUpdate(h.store.Get())
 }
 
 func reviewEventIDFromPath(path string) string {
