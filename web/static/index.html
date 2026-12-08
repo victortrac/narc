@@ -24,6 +24,11 @@
         </div>
 
         <div class="header-statuses">
+          <div id="action-activity" class="action-activity" role="status" aria-live="polite" hidden>
+            <span class="btn-spinner" aria-hidden="true"></span>
+            <span id="action-activity-label">Working&hellip;</span>
+          </div>
+
           <div id="ws-status">
             <span id="ws-dot"></span>
             <span id="ws-label">Connecting&hellip;</span>
@@ -110,7 +115,7 @@
                   <form id="watchlist-form">
                     <textarea id="watchlist-input" class="settings-textarea mono" rows="16" spellcheck="false" placeholder="files:&#10;  - path: ~/.ssh/*&#10;    rules: []&#10;&#10;network:&#10;  - destination: api.openai.com:443&#10;    rules: []"></textarea>
                     <div class="form-actions settings-actions">
-                      <button type="submit" class="btn btn-primary">Save Watchlist</button>
+                      <button type="submit" id="btn-save-watchlist" class="btn btn-primary">Save Watchlist</button>
                       <span id="watchlist-status" class="settings-status" aria-live="polite"></span>
                     </div>
                   </form>
@@ -164,6 +169,7 @@
                 <tbody id="audit-tbody"></tbody>
               </table>
             </div>
+            <div id="audit-pagination" class="audit-pagination" hidden></div>
             <div id="audit-empty" class="empty-state">Loading&hellip;</div>
           </section>
         </section>

@@ -5,26 +5,22 @@
 }
 
 :root {
-  --bg-canvas: oklch(0.16 0.02 250);
   --bg-shell: oklch(0.2 0.02 250);
   --bg-panel: oklch(0.24 0.02 248);
   --bg-panel-strong: oklch(0.19 0.02 248);
   --bg-log: oklch(0.11 0.015 248);
-  --bg-log-alt: oklch(0.14 0.015 248);
   --border: oklch(0.36 0.02 248 / 0.62);
   --border-muted: oklch(0.3 0.02 248 / 0.46);
   --text-primary: oklch(0.92 0.01 248);
   --text-secondary: oklch(0.72 0.015 248);
   --text-muted: oklch(0.58 0.015 248);
   --accent: oklch(0.78 0.04 230);
-  --accent-strong: oklch(0.71 0.06 230);
   --success: oklch(0.77 0.1 150);
   --danger: oklch(0.69 0.12 28);
   --warning: oklch(0.8 0.11 90);
   --mono-tint: oklch(0.82 0.02 248);
   --font-sans: "IBM Plex Sans", "Aptos", "Segoe UI", sans-serif;
   --font-mono: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
-  --radius-sm: 10px;
   --radius-md: 16px;
   --radius-lg: 22px;
   --shadow-shell: 0 24px 64px rgba(0, 0, 0, 0.28);
@@ -191,6 +187,37 @@ h3 {
   font-size: 12px;
 }
 
+.action-activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  border: 1px solid rgba(119, 158, 255, 0.32);
+  border-radius: 999px;
+  background: rgba(119, 158, 255, 0.12);
+  color: #dbe5ff;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+@keyframes narc-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.btn-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  flex-shrink: 0;
+  animation: narc-spin 0.65s linear infinite;
+}
+
 .header-toggle {
   display: inline-flex;
   align-items: center;
@@ -269,28 +296,24 @@ h3 {
   border-radius: var(--radius-md);
   border: 1px solid rgba(229, 147, 93, 0.32);
   background: rgba(229, 147, 93, 0.12);
-  backdrop-filter: blur(12px);
   color: #f4c9aa;
   opacity: 0;
+  visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.25s ease;
+  transition: opacity 0.25s ease, visibility 0.25s ease;
 }
 
 .status-banner.visible {
+  backdrop-filter: blur(12px);
   opacity: 1;
+  visibility: visible;
   pointer-events: auto;
 }
 
 .workspace-flash {
   padding: 12px 14px;
   border-radius: var(--radius-md);
-  border: 1px solid rgba(229, 147, 93, 0.32);
-  background: rgba(229, 147, 93, 0.08);
-  color: #f4c9aa;
-}
-
-.workspace-flash {
-  border-color: rgba(109, 152, 255, 0.24);
+  border: 1px solid rgba(109, 152, 255, 0.24);
   background: rgba(109, 152, 255, 0.08);
   color: #dbe5ff;
 }
@@ -311,7 +334,6 @@ h3 {
   min-height: 0;
   display: grid;
   gap: 10px;
-  transition: grid-template-rows 180ms ease;
 }
 
 #command-center[data-console-mode="workspace"] {
@@ -363,7 +385,6 @@ h3 {
   gap: 10px;
 }
 
-.workspace-copy,
 .panel-copy,
 .terminal-hint,
 .settings-meta,
@@ -372,7 +393,18 @@ h3 {
   color: var(--text-secondary);
 }
 
-.workspace-copy,
+.settings-status-pending {
+  color: var(--text-secondary);
+}
+
+.settings-status-success {
+  color: var(--success);
+}
+
+.settings-status-error {
+  color: var(--danger);
+}
+
 .panel-copy {
   max-width: 64ch;
   margin-top: 6px;
@@ -402,10 +434,6 @@ h3 {
   border-radius: var(--radius-lg);
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.02), rgba(0, 0, 0, 0.1)), var(--bg-panel);
   padding: 14px;
-}
-
-.focus-panel {
-  min-height: 0;
 }
 
 .focus-empty h3 + p {
@@ -480,6 +508,10 @@ h3 {
 
 .btn,
 .event-action-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   border: 0;
   border-radius: 999px;
   padding: 7px 12px;
@@ -502,6 +534,15 @@ h3 {
   cursor: not-allowed;
   opacity: 0.6;
   transform: none;
+}
+
+.btn.is-loading,
+.event-action-pill.is-loading,
+.header-toggle.is-loading,
+.wl-rule-action-btn.is-loading,
+.wl-entry-delete.is-loading {
+  cursor: progress;
+  opacity: 0.85;
 }
 
 .btn {
@@ -683,7 +724,6 @@ h3 {
 
 .search-input,
 .filter-select,
-.form-input,
 .settings-textarea {
   width: 100%;
   border: 1px solid var(--border);
@@ -708,17 +748,6 @@ h3 {
   font-family: var(--font-mono);
 }
 
-.form-row {
-  display: grid;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-
-.form-row span {
-  color: var(--text-secondary);
-  font-size: 12px;
-}
-
 .form-actions,
 .settings-actions {
   display: flex;
@@ -732,6 +761,22 @@ h3 {
   border: 1px solid var(--border-muted);
   border-radius: 18px;
   background: var(--bg-panel-strong);
+  contain: content;
+}
+
+#audit-tbody tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 34px;
+}
+
+.audit-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 4px 2px;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 .data-table {
@@ -949,13 +994,13 @@ h3 {
   transition: background 120ms ease;
 }
 
-.wl-section-header:hover {
-  filter: brightness(1.08);
-}
-
 .wl-section-header[data-section="files"] {
   border-left: 4px solid #58a6ff;
   background: #15203a;
+}
+
+.wl-section-header[data-section="files"]:hover {
+  background: #1b2847;
 }
 
 .wl-section-header[data-section="network"] {
@@ -963,9 +1008,17 @@ h3 {
   background: #231530;
 }
 
+.wl-section-header[data-section="network"]:hover {
+  background: #2c1b3c;
+}
+
 .wl-section-header[data-section="executables"] {
   border-left: 4px solid #d29922;
   background: #261d0f;
+}
+
+.wl-section-header[data-section="executables"]:hover {
+  background: #312513;
 }
 
 .wl-section-icon {
@@ -1051,8 +1104,12 @@ h3 {
   background: #151b23;
 }
 
-.wl-entry-row:hover {
-  filter: brightness(1.06);
+.wl-entry-row:nth-child(odd):hover {
+  background: #141a23;
+}
+
+.wl-entry-row:nth-child(even):hover {
+  background: #1c242e;
 }
 
 .wl-entry-row.wl-jump-highlight {
@@ -1064,8 +1121,12 @@ h3 {
   opacity: 0.68;
 }
 
-.wl-entry-row-pending-delete:hover {
-  filter: none;
+.wl-entry-row-pending-delete:nth-child(odd):hover {
+  background: #0d1117;
+}
+
+.wl-entry-row-pending-delete:nth-child(even):hover {
+  background: #151b23;
 }
 
 .wl-entry-row-pending-delete .wl-entry-path,
@@ -1516,6 +1577,7 @@ h3 {
   border-top: 1px solid rgba(255, 255, 255, 0.04);
   background: rgba(0, 0, 0, 0.12);
   border-radius: 14px;
+  contain: content;
 }
 
 .live-log-row {
@@ -1526,6 +1588,8 @@ h3 {
   border-bottom: 1px solid rgba(255, 255, 255, 0.03);
   cursor: pointer;
   user-select: text;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 34px;
 }
 
 .live-log-row:nth-child(odd) {

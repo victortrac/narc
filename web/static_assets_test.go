@@ -460,7 +460,6 @@ func TestStyleCSSKeepsHiddenViewsHiddenAndUsesSplitShell(t *testing.T) {
 	for _, marker := range []string{
 		"#command-center[data-console-mode=\"workspace\"]",
 		"#command-center[data-console-mode=\"monitoring\"]",
-		"transition: grid-template-rows",
 	} {
 		if !strings.Contains(css, marker) {
 			t.Fatalf("expected accordion-band shell marker %q", marker)
@@ -715,6 +714,50 @@ func TestAppJSWebSocketReconnectErrorHandlingAndUIStateFixes(t *testing.T) {
 	} {
 		if !strings.Contains(js, marker) {
 			t.Fatalf("expected %q in app.js", marker)
+		}
+	}
+}
+
+func TestUIActionSpinnersAndActivityIndicator(t *testing.T) {
+	html := readStaticFile(t, "static/index.html")
+	css := readStaticFile(t, "static/style.css")
+	js := readStaticFile(t, "static/app.js")
+
+	for _, marker := range []string{
+		`id="action-activity"`,
+		`id="action-activity-label"`,
+		`class="btn-spinner"`,
+		`id="btn-save-watchlist"`,
+	} {
+		if !strings.Contains(html, marker) {
+			t.Fatalf("expected %q in index.html for action loading feedback", marker)
+		}
+	}
+
+	for _, marker := range []string{
+		"@keyframes narc-spin",
+		".btn-spinner",
+		".action-activity",
+		".btn.is-loading",
+		".event-action-pill.is-loading",
+	} {
+		if !strings.Contains(css, marker) {
+			t.Fatalf("expected %q in style.css for action spinners", marker)
+		}
+	}
+
+	for _, marker := range []string{
+		"pendingActions",
+		"beginPendingAction",
+		"endPendingAction",
+		"updateActivityIndicator",
+		"setButtonLoading",
+		"renderSpinnerHTML",
+		"'Allowing future...'",
+		"'Updating rule...'",
+	} {
+		if !strings.Contains(js, marker) {
+			t.Fatalf("expected %q in app.js for action loading state", marker)
 		}
 	}
 }

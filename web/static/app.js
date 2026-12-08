@@ -47,6 +47,10 @@
   var unauthorizedMessage = 'NARC rejected this browser session. Open the UI with the current #token=... URL from `narc start` or run `./narc ui`.';
   var MAX_LIVE_ROWS = 200;
   var MAX_STORED_EVENTS = 2000;
+  var AUDIT_PAGE_SIZE = 200;
+  var MAX_TAINT_HISTORY_ROWS = 200;
+  var MAX_GLOB_CACHE = 1024;
+  var SEARCH_DEBOUNCE_MS = 150;
   var PENDING_DELETE_MS = 5000;
   var PENDING_DELETE_FADE_MS = 400;
   var CONSOLE_MODES = ['workspace', 'monitoring'];
@@ -55,7 +59,51 @@
   var flashTimer = null;
   var watchlistJumpTimer = null;
   var liveUpdateFrame = 0;
+  var liveUpdateFocusDirty = false;
+  var liveLogDeferredDuringSelection = false;
+  var lastLiveFilterKey = '';
   var wsHasConnectedOnce = false;
+  var activeWS = null;
+  var reconnectTimer = null;
+  var eventsById = new Map();
+  var globRegExpCache = new Map();
+  var rulesVersion = 0;
+  var pendingActionsVersion = 0;
+  var inFlightLoads = { events: null, mutedAlerts: null, settings: null, taint: null };
+
+  var timeFormatter = (typeof Intl !== 'undefined' && Intl.DateTimeFormat)
+    ? new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' })
+    : null;
+  var dateTimeFormatter = (typeof Intl !== 'undefined' && Intl.DateTimeFormat)
+    ? new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' })
+    : null;
+
+  function formatTime(ts) {
+    if (!ts) return '';
+    var d = new Date(ts);
+    if (isNaN(d.getTime())) return String(ts);
+    return timeFormatter ? timeFormatter.format(d) : d.toLocaleTimeString();
+  }
+
+  function formatDateTime(ts) {
+    if (!ts) return '';
+    var d = new Date(ts);
+    if (isNaN(d.getTime())) return String(ts);
+    return dateTimeFormatter ? dateTimeFormatter.format(d) : d.toLocaleString();
+  }
+
+  function debounce(fn, delay) {
+    var timer = null;
+    return function () {
+      var args = arguments;
+      var ctx = this;
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(function () {
+        timer = null;
+        fn.apply(ctx, args);
+      }, delay);
+    };
+  }
 
   var state = {
     consoleMode: 'workspace',
@@ -65,7 +113,6 @@
     allEvents: [],
     mutedAlerts: [],
     taint: {
-      boot_id: '',
       live_processes: {},
       derived_files: {},
       historical_processes: []
@@ -78,12 +125,13 @@
     expandedEntries: {},
     editingRule: null,
     addingEntry: null,
+    pendingActions: {},
     pendingDeletes: { entries: {}, rules: {} },
     searchQuery: '',
     searchFilter: 'all',
     liveSearchQuery: '',
     liveDecisionFilter: '',
-    settingsLoaded: false,
+    auditVisibleLimit: AUDIT_PAGE_SIZE,
     enforcementPaused: false
   };
 
@@ -262,6 +310,66 @@
     }, 3500);
   }
 
+  function actionKey(action, targetId) {
+    return String(action || '') + ':' + String(targetId || '');
+  }
+
+  function isActionPending(key) {
+    return !!state.pendingActions[key];
+  }
+
+  function renderSpinnerHTML() {
+    return '<span class="btn-spinner" aria-hidden="true"></span>';
+  }
+
+  function updateActivityIndicator() {
+    var indicator = document.getElementById('action-activity');
+    var labelEl = document.getElementById('action-activity-label');
+    if (!indicator || !labelEl) return;
+
+    var keys = Object.keys(state.pendingActions);
+    if (!keys.length) {
+      indicator.hidden = true;
+      return;
+    }
+    var latest = state.pendingActions[keys[keys.length - 1]];
+    labelEl.textContent = (latest && latest.label) || 'Working...';
+    indicator.hidden = false;
+  }
+
+  function beginPendingAction(key, label) {
+    state.pendingActions[key] = { label: label || 'Working...' };
+    pendingActionsVersion += 1;
+    updateActivityIndicator();
+  }
+
+  function endPendingAction(key) {
+    delete state.pendingActions[key];
+    pendingActionsVersion += 1;
+    updateActivityIndicator();
+  }
+
+  function setButtonLoading(btn, loading) {
+    if (!btn) return;
+    btn.classList.toggle('is-loading', !!loading);
+    btn.disabled = !!loading;
+    if (loading) {
+      btn.setAttribute('aria-busy', 'true');
+      if (!btn.querySelector('.btn-spinner')) {
+        var spinner = document.createElement('span');
+        spinner.className = 'btn-spinner';
+        spinner.setAttribute('aria-hidden', 'true');
+        btn.insertBefore(spinner, btn.firstChild);
+      }
+    } else {
+      btn.removeAttribute('aria-busy');
+      var existing = btn.querySelector('.btn-spinner');
+      if (existing && existing.parentNode === btn) {
+        btn.removeChild(existing);
+      }
+    }
+  }
+
   function applyHashMode() {
     setActiveMode(modeFromHash(window.location.hash), false);
   }
@@ -298,9 +406,13 @@
       return;
     }
 
-    renderPoliciesWorkspace();
-    renderAuditTable();
-    renderTaintView();
+    if (mode === 'policies') {
+      renderPoliciesWorkspace();
+    } else if (mode === 'audit') {
+      renderAuditTable();
+    } else if (mode === 'taint') {
+      renderTaintView();
+    }
   }
 
   document.querySelectorAll('.console-mode-tab').forEach(function (tab) {
@@ -467,68 +579,79 @@
 
   function globToRegExp(pattern) {
     var p = String(pattern || '');
-    var regex = '^';
-    var i = 0;
+    if (globRegExpCache.has(p)) {
+      return globRegExpCache.get(p);
+    }
 
+    var compiled = null;
     if (p === '~') {
-      return new RegExp('^(?:/home/[^/]+|/root)$');
-    }
-    if (p.indexOf('~/') === 0) {
-      regex += '(?:/home/[^/]+|/root)/';
-      i = 2;
-    }
+      compiled = new RegExp('^(?:/home/[^/]+|/root)$');
+    } else {
+      var regex = '^';
+      var i = 0;
+      if (p.indexOf('~/') === 0) {
+        regex += '(?:/home/[^/]+|/root)/';
+        i = 2;
+      }
 
-    while (i < p.length) {
-      var ch = p.charAt(i);
-      if (ch === '*') {
-        if (p.charAt(i + 1) === '*') {
-          if (p.charAt(i + 2) === '/') {
-            regex += '(?:.*/)?';
+      while (i < p.length) {
+        var ch = p.charAt(i);
+        if (ch === '*') {
+          if (p.charAt(i + 1) === '*') {
+            if (p.charAt(i + 2) === '/') {
+              regex += '(?:.*/)?';
+              i += 3;
+              continue;
+            }
+            regex += '.*';
+            i += 2;
+            continue;
+          }
+          regex += '[^/]*';
+          i += 1;
+          continue;
+        }
+        if (ch === '/') {
+          if (p.slice(i, i + 4) === '/**/') {
+            regex += '/(?:.*/)?';
+            i += 4;
+            continue;
+          }
+          if (i + 3 === p.length && p.slice(i) === '/**') {
+            regex += '(?:/.*)?';
             i += 3;
             continue;
           }
-          regex += '.*';
-          i += 2;
+          regex += '/';
+          i += 1;
           continue;
         }
-        regex += '[^/]*';
-        i += 1;
-        continue;
-      }
-      if (ch === '/') {
-        if (p.slice(i, i + 4) === '/**/') {
-          regex += '/(?:.*/)?';
-          i += 4;
+        if (ch === '?') {
+          regex += '[^/]';
+          i += 1;
           continue;
         }
-        if (i + 3 === p.length && p.slice(i) === '/**') {
-          regex += '(?:/.*)?';
-          i += 3;
-          continue;
+        if ('\\^$.|+()[]{}'.indexOf(ch) !== -1) {
+          regex += '\\' + ch;
+        } else {
+          regex += ch;
         }
-        regex += '/';
         i += 1;
-        continue;
       }
-      if (ch === '?') {
-        regex += '[^/]';
-        i += 1;
-        continue;
+
+      regex += '$';
+      try {
+        compiled = new RegExp(regex);
+      } catch (_err) {
+        compiled = null;
       }
-      if ('\\^$.|+()[]{}'.indexOf(ch) !== -1) {
-        regex += '\\' + ch;
-      } else {
-        regex += ch;
-      }
-      i += 1;
     }
 
-    regex += '$';
-    try {
-      return new RegExp(regex);
-    } catch (_err) {
-      return null;
+    if (globRegExpCache.size >= MAX_GLOB_CACHE) {
+      globRegExpCache.clear();
     }
+    globRegExpCache.set(p, compiled);
+    return compiled;
   }
 
   function matchesWatchPattern(pattern, value) {
@@ -683,27 +806,58 @@
   }
 
   function findEventById(id) {
-    for (var i = 0; i < state.allEvents.length; i++) {
-      if (state.allEvents[i] && state.allEvents[i].id === id) return state.allEvents[i];
-    }
-    return null;
+    if (!id) return null;
+    return eventsById.get(id) || null;
   }
 
   function selectedEvent() {
     return findEventById(state.selectedEventId);
   }
 
-  function upsertEventRecord(event) {
-    if (!event || !event.id) return;
+  function eventSearchText(event) {
+    if (!event) return '';
+    if (event._searchText === undefined) {
+      event._searchText = (
+        eventExecutable(event) + ' ' +
+        formatResource(event) + ' ' +
+        String(event.decision || '') + ' ' +
+        String(event.taint_reason || '') + ' ' +
+        String((event.provider_tags || []).join(' ')) + ' ' +
+        String(formatActor(event) || '')
+      ).toLowerCase();
+    }
+    return event._searchText;
+  }
+
+  function rebuildEventIndex() {
+    eventsById.clear();
     for (var i = 0; i < state.allEvents.length; i++) {
-      if (state.allEvents[i] && state.allEvents[i].id === event.id) {
-        state.allEvents[i] = event;
-        return;
+      var ev = state.allEvents[i];
+      if (ev && ev.id) {
+        eventsById.set(ev.id, ev);
       }
     }
+  }
+
+  function upsertEventRecord(event) {
+    if (!event || !event.id) return;
+    if (eventsById.has(event.id)) {
+      eventsById.set(event.id, event);
+      for (var i = 0; i < state.allEvents.length; i++) {
+        if (state.allEvents[i] && state.allEvents[i].id === event.id) {
+          state.allEvents[i] = event;
+          return;
+        }
+      }
+      return;
+    }
+    eventsById.set(event.id, event);
     state.allEvents.unshift(event);
-    if (state.allEvents.length > MAX_STORED_EVENTS) {
-      state.allEvents.length = MAX_STORED_EVENTS;
+    while (state.allEvents.length > MAX_STORED_EVENTS) {
+      var evicted = state.allEvents.pop();
+      if (evicted && evicted.id) {
+        eventsById.delete(evicted.id);
+      }
     }
   }
 
@@ -715,7 +869,7 @@
     event.reviewed_at = new Date().toISOString();
   }
 
-  function futureStateForEvent(event) {
+  function futureStateForEvent(event, matchedTarget) {
     // If the event was explicitly reviewed, show the review action result.
     var reviewAction = String((event && event.review_action) || '').toLowerCase();
     if (reviewAction === 'allow_future') return { kind: 'allow', label: 'Will Allow' };
@@ -733,7 +887,9 @@
     // Past events with a final decision should not be retroactively
     // relabeled when new rules are added after the fact.
     if (event.needs_review) {
-      var matchedRule = findMatchingRuleForEvent(event);
+      var matchedRule = matchedTarget !== undefined
+        ? (matchedTarget && matchedTarget.rule ? matchedTarget.rule : null)
+        : findMatchingRuleForEvent(event);
       if (matchedRule) {
         var d = String(matchedRule.decision || '').toLowerCase();
         if (d === 'allow') return { kind: 'allow', label: matchedRule.no_taint ? 'Will Allow (Trusted)' : 'Will Allow', rule: matchedRule };
@@ -744,8 +900,7 @@
     return null;
   }
 
-  function renderFutureStateBadge(event) {
-    var stateValue = futureStateForEvent(event);
+  function renderFutureStateBadge(stateValue) {
     if (!stateValue) return '';
     var cls = 'event-state-chip ';
     if (stateValue.kind === 'allow') cls += 'event-state-chip-allow';
@@ -755,10 +910,10 @@
     return '<span class="' + cls + '">' + esc(stateValue.label) + '</span>';
   }
 
-  function renderLiveRowActions(event) {
+  function renderLiveRowActions(event, precomputedState) {
     var id = event.id || '';
     var actions = [];
-    var stateValue = futureStateForEvent(event);
+    var stateValue = precomputedState !== undefined ? precomputedState : futureStateForEvent(event);
 
     if (event.needs_review && decisionLabel(event.decision) === 'deny') {
       if (!stateValue || stateValue.kind !== 'allow') {
@@ -773,7 +928,7 @@
     }
 
     if (stateValue && stateValue.kind === 'muted') {
-      actions.push(renderFutureStateBadge(event));
+      actions.push(renderFutureStateBadge(stateValue));
       if (stateValue.mutedRule && stateValue.mutedRule.id) {
         actions.push(renderPillButton('Unsilence', 'neutral', 'unsilence-muted', stateValue.mutedRule.id));
       }
@@ -781,19 +936,19 @@
     }
 
     if (stateValue && stateValue.kind === 'allow') {
-      actions.push(renderFutureStateBadge(event));
+      actions.push(renderFutureStateBadge(stateValue));
       actions.push(renderPillButton('Deny Future', 'deny', 'deny-event', id));
       return actions.join('');
     }
 
     if (stateValue && stateValue.kind === 'deny') {
-      actions.push(renderFutureStateBadge(event));
+      actions.push(renderFutureStateBadge(stateValue));
       actions.push(renderPillButton('Allow Future', 'allow', 'allow-event', id));
       return actions.join('');
     }
 
     if (stateValue && stateValue.kind === 'ack') {
-      actions.push(renderFutureStateBadge(event));
+      actions.push(renderFutureStateBadge(stateValue));
       actions.push(renderPillButton('Allow Future', 'allow', 'allow-event', id));
       actions.push(renderPillButton('Deny Future', 'deny', 'deny-event', id));
       return actions.join('');
@@ -813,11 +968,13 @@
   }
 
   function renderPillButton(label, tone, action, targetId) {
-    return '<button type="button" class="event-action-pill event-action-pill-' + escAttr(tone) + '" data-action="' + escAttr(action) + '" data-id="' + escAttr(targetId || '') + '">' + esc(label) + '</button>';
+    var pending = isActionPending(actionKey(action, targetId));
+    var cls = 'event-action-pill event-action-pill-' + escAttr(tone) + (pending ? ' is-loading' : '');
+    return '<button type="button" class="' + cls + '" data-action="' + escAttr(action) + '" data-id="' + escAttr(targetId || '') + '"' + (pending ? ' disabled aria-busy="true"' : '') + '>' + (pending ? renderSpinnerHTML() : '') + esc(label) + '</button>';
   }
 
-  function renderMatchingWatchTargetButton(event) {
-    var target = findMatchingWatchTargetForEvent(event);
+  function renderMatchingWatchTargetButton(event, precomputedTarget) {
+    var target = precomputedTarget !== undefined ? precomputedTarget : findMatchingWatchTargetForEvent(event);
     if (!target || !target.entryId) return '';
     var label = target.ruleId ? 'Show Matching Rule in Watchlist' : 'Show Matching Watch in Watchlist';
     return '<button type="button" class="btn btn-secondary focus-jump-action" data-action="jump-matching-rule">' + esc(label) + '</button>';
@@ -885,50 +1042,153 @@
     return decision === filter;
   }
 
-  function matchesLiveLogFilters(event) {
-    var query = String(state.liveSearchQuery || '').toLowerCase();
-    var decisionFilter = String(state.liveDecisionFilter || '').toLowerCase();
+  function matchesLiveLogFilters(event, query, decisionFilter) {
+    if (query === undefined) query = String(state.liveSearchQuery || '').toLowerCase();
+    if (decisionFilter === undefined) decisionFilter = String(state.liveDecisionFilter || '').toLowerCase();
     if (!liveDecisionMatches(event, decisionFilter)) return false;
     if (!query) return true;
-
-    var hay =
-      eventExecutable(event) + ' ' +
-      formatResource(event) + ' ' +
-      String(event.decision || '') + ' ' +
-      String(event.taint_reason || '') + ' ' +
-      String((event.provider_tags || []).join(' ')) + ' ' +
-      String(formatActor(event) || '');
-    return hay.toLowerCase().indexOf(query) !== -1;
+    return eventSearchText(event).indexOf(query) !== -1;
   }
 
-  function renderLiveLog() {
+  function liveRowClass(event) {
+    var rowClass = 'live-log-row';
+    if (state.selectedEventId === event.id) rowClass += ' selected';
+    if (event.needs_review && decisionLabel(event.decision) === 'deny') rowClass += ' review';
+    return rowClass;
+  }
+
+  function liveRowSignature(event) {
+    var tags = (event.provider_tags && event.provider_tags.length) ? event.provider_tags.join(',') : '';
+    return (
+      String(event.timestamp || '') + '|' +
+      String(event.decision || '') + '|' +
+      String(event.needs_review ? 1 : 0) + '|' +
+      String(event.review_action || '') + '|' +
+      String(event.tainted ? 1 : 0) + '|' +
+      String(event.taint_reason || '') + '|' +
+      tags + '|' +
+      String(rulesVersion) + '|' +
+      String(pendingActionsVersion)
+    );
+  }
+
+  function renderLiveRowInnerHTML(event) {
+    var taint = event.tainted ? (event.provider_tags && event.provider_tags.length ? event.provider_tags.join(', ') : (event.taint_reason || 'tainted')) : 'clean';
+    var summary = displayEventSummary(event);
+    return (
+      '<span>' + esc(formatTime(event.timestamp)) + '</span>' +
+      '<span class="decision ' + decisionClass(event.decision) + '">' + esc(String(event.decision || 'pending').toUpperCase()) + '</span>' +
+      '<span class="log-text" title="' + escAttr(summary) + '">' + esc(summary) + '</span>' +
+      '<span class="log-taint" title="' + escAttr(taint) + '">' + esc(taint) + '</span>' +
+      '<span class="event-actions">' + renderLiveRowActions(event) + '</span>'
+    );
+  }
+
+  function buildLiveRowElement(event, rowClass, sig) {
+    var el = document.createElement('div');
+    el.className = rowClass;
+    el.setAttribute('data-action', 'select-live-event');
+    el.setAttribute('data-event-id', event.id || '');
+    el.innerHTML = renderLiveRowInnerHTML(event);
+    el._renderSig = sig;
+    return el;
+  }
+
+  function collectLiveEventsToRender(query, decisionFilter) {
+    if (!query && !decisionFilter) {
+      return state.allEvents.slice(0, MAX_LIVE_ROWS);
+    }
+    var result = [];
+    for (var i = 0; i < state.allEvents.length && result.length < MAX_LIVE_ROWS; i++) {
+      var ev = state.allEvents[i];
+      if (matchesLiveLogFilters(ev, query, decisionFilter)) {
+        result.push(ev);
+      }
+    }
+    return result;
+  }
+
+  function renderLiveLog(forceFullRebuild) {
     var container = document.getElementById('events-stream');
-    var filtered = state.allEvents.filter(matchesLiveLogFilters);
-    var eventsToRender = filtered.slice(0, MAX_LIVE_ROWS);
+    if (!container) return;
+
+    if (!forceFullRebuild && hasLiveLogTextSelection()) {
+      liveLogDeferredDuringSelection = true;
+      return;
+    }
+    liveLogDeferredDuringSelection = false;
+
+    var query = String(state.liveSearchQuery || '').toLowerCase();
+    var decisionFilter = String(state.liveDecisionFilter || '').toLowerCase();
+    var filterKey = query + '\0' + decisionFilter;
+    var eventsToRender = collectLiveEventsToRender(query, decisionFilter);
     document.getElementById('live-count').textContent = String(eventsToRender.length);
 
     if (!eventsToRender.length) {
+      lastLiveFilterKey = filterKey;
       container.innerHTML = '<div class="empty-state">' + (state.allEvents.length ? 'No live events match the current filters.' : 'Waiting for events...') + '</div>';
       return;
     }
 
-    container.innerHTML = eventsToRender.map(function (event) {
-      var taint = event.tainted ? (event.provider_tags && event.provider_tags.length ? event.provider_tags.join(', ') : (event.taint_reason || 'tainted')) : 'clean';
-      var rowClass = 'live-log-row';
-      if (state.selectedEventId === event.id) rowClass += ' selected';
-      if (event.needs_review && decisionLabel(event.decision) === 'deny') rowClass += ' review';
+    var canPatch = !forceFullRebuild && filterKey === lastLiveFilterKey && container.firstElementChild && container.firstElementChild.classList.contains('live-log-row');
+    lastLiveFilterKey = filterKey;
 
-      return (
-        '<div class="' + rowClass + '" data-action="select-live-event" data-event-id="' + escAttr(event.id || '') + '">' +
-          '<span>' + esc(event.timestamp ? new Date(event.timestamp).toLocaleTimeString() : '') + '</span>' +
-          '<span class="decision ' + decisionClass(event.decision) + '">' + esc(String(event.decision || 'pending').toUpperCase()) + '</span>' +
-          '<span class="log-text" title="' + escAttr(displayEventSummary(event)) + '">' + esc(displayEventSummary(event)) + '</span>' +
-          '<span class="log-taint" title="' + escAttr(taint) + '">' + esc(taint) + '</span>' +
-          '<span class="event-actions">' + renderLiveRowActions(event) + '</span>' +
-        '</div>'
-      );
-    }).join('');
+    if (!canPatch) {
+      var frag = document.createDocumentFragment();
+      for (var j = 0; j < eventsToRender.length; j++) {
+        var ev = eventsToRender[j];
+        frag.appendChild(buildLiveRowElement(ev, liveRowClass(ev), liveRowSignature(ev)));
+      }
+      container.textContent = '';
+      container.appendChild(frag);
+      return;
+    }
+
+    var existingById = new Map();
+    for (var c = 0; c < container.children.length; c++) {
+      var child = container.children[c];
+      var cid = child.getAttribute('data-event-id');
+      if (cid) existingById.set(cid, child);
+    }
+
+    for (var i = 0; i < eventsToRender.length; i++) {
+      var event = eventsToRender[i];
+      var rowClass = liveRowClass(event);
+      var sig = liveRowSignature(event);
+      var existing = event.id ? existingById.get(event.id) : null;
+      var node;
+
+      if (existing) {
+        existingById.delete(event.id);
+        if (existing.className !== rowClass) {
+          existing.className = rowClass;
+        }
+        if (existing._renderSig !== sig) {
+          existing.innerHTML = renderLiveRowInnerHTML(event);
+          existing._renderSig = sig;
+        }
+        node = existing;
+      } else {
+        node = buildLiveRowElement(event, rowClass, sig);
+      }
+
+      var currentAtIndex = container.children[i] || null;
+      if (currentAtIndex !== node) {
+        container.insertBefore(node, currentAtIndex);
+      }
+    }
+
+    while (container.children.length > eventsToRender.length) {
+      container.removeChild(container.lastChild);
+    }
   }
+
+  document.addEventListener('selectionchange', function () {
+    if (liveLogDeferredDuringSelection && !hasLiveLogTextSelection()) {
+      liveLogDeferredDuringSelection = false;
+      scheduleLiveUpdate();
+    }
+  });
 
   // ── Policies Workspace ──
 
@@ -953,10 +1213,12 @@
     }
 
     var actor = formatActor(event);
-    var futureState = renderFutureStateBadge(event);
-    var controls = renderLiveRowActions(event);
-    var watchTargetControl = renderMatchingWatchTargetButton(event);
-    var matchingRule = findMatchingRuleForEvent(event);
+    var matchedTarget = findMatchingWatchTargetForEvent(event);
+    var futureStateVal = futureStateForEvent(event, matchedTarget);
+    var futureState = renderFutureStateBadge(futureStateVal);
+    var controls = renderLiveRowActions(event, futureStateVal);
+    var watchTargetControl = renderMatchingWatchTargetButton(event, matchedTarget);
+    var matchingRule = matchedTarget && matchedTarget.rule ? matchedTarget.rule : null;
     var pid = displayEventPid(event);
     var res = eventResource(event);
     var liveTaintProc = (pid && state.taint && state.taint.live_processes) ? state.taint.live_processes[String(pid)] : null;
@@ -964,10 +1226,12 @@
     var tags = Array.isArray(event.provider_tags) && event.provider_tags.length ? event.provider_tags.join(', ') : 'tainted';
     if (controls) focusActions.push(controls);
     if (res.type === 'file' && event.id) {
-      focusActions.push('<button type="button" class="btn btn-primary btn-sm focus-trust-action" data-action="trust-event" data-event-id="' + escAttr(event.id) + '">Allow &amp; Trust (No Taint)</button>');
+      var trustPending = isActionPending(actionKey('trust-event', event.id));
+      focusActions.push('<button type="button" class="btn btn-primary btn-sm focus-trust-action' + (trustPending ? ' is-loading' : '') + '" data-action="trust-event" data-event-id="' + escAttr(event.id) + '"' + (trustPending ? ' disabled aria-busy="true"' : '') + '>' + (trustPending ? renderSpinnerHTML() : '') + 'Allow &amp; Trust (No Taint)</button>');
     }
     if (liveTaintProc) {
-      focusActions.push('<button type="button" class="btn btn-secondary btn-sm focus-taint-action" data-action="untaint-process" data-taint-pid="' + escAttr(pid) + '">Untaint PID ' + esc(pid) + '</button>');
+      var untaintPending = isActionPending(actionKey('untaint-process', pid));
+      focusActions.push('<button type="button" class="btn btn-secondary btn-sm focus-taint-action' + (untaintPending ? ' is-loading' : '') + '" data-action="untaint-process" data-taint-pid="' + escAttr(pid) + '"' + (untaintPending ? ' disabled aria-busy="true"' : '') + '>' + (untaintPending ? renderSpinnerHTML() : '') + 'Untaint PID ' + esc(pid) + '</button>');
     }
     if (watchTargetControl) focusActions.push(watchTargetControl);
     panel.innerHTML =
@@ -1008,10 +1272,7 @@
   }
 
   function formatTaintTimestamp(ts) {
-    if (!ts) return '';
-    var d = new Date(ts);
-    if (isNaN(d.getTime())) return String(ts);
-    return d.toLocaleTimeString();
+    return formatTime(ts);
   }
 
   function formatTaintTags(tags) {
@@ -1028,7 +1289,57 @@
     badge.hidden = totalLive === 0;
   }
 
+  function renderTaintHistory() {
+    var historyDetails = document.getElementById('taint-history-details');
+    var historyCountEl = document.getElementById('taint-history-count');
+    var historyTable = document.getElementById('taint-history-table');
+    var historyTbody = document.getElementById('taint-history-tbody');
+    var historyEmpty = document.getElementById('taint-history-empty');
+    if (!historyTbody) return;
+
+    var rawHistory = Array.isArray(state.taint && state.taint.historical_processes) ? state.taint.historical_processes : [];
+    if (historyCountEl) historyCountEl.textContent = String(rawHistory.length);
+
+    if (historyDetails && !historyDetails.open) {
+      return;
+    }
+
+    if (!rawHistory.length) {
+      if (historyTable) historyTable.hidden = true;
+      if (historyEmpty) historyEmpty.hidden = false;
+      historyTbody.innerHTML = '';
+      return;
+    }
+
+    var start = Math.max(rawHistory.length - MAX_TAINT_HISTORY_ROWS, 0);
+    var rows = [];
+    for (var i = rawHistory.length - 1; i >= start; i--) {
+      var proc = rawHistory[i];
+      var pidVal = proc.pid !== undefined && proc.pid !== null ? proc.pid : '';
+      var procLabel = (proc.executable || 'unknown') + (pidVal !== '' ? (' (PID: ' + String(pidVal) + ')') : '');
+      var actor = formatActor(proc) || '-';
+      var tags = formatTaintTags(proc.provider_tags);
+      var reason = proc.taint_reason || '-';
+      rows.push(
+        '<tr>' +
+          '<td class="col-exe mono" title="' + escAttr(procLabel) + '">' + esc(procLabel) + '</td>' +
+          '<td class="col-user">' + esc(actor) + '</td>' +
+          '<td>' + esc(tags) + '</td>' +
+          '<td title="' + escAttr(reason) + '">' + esc(reason) + '</td>' +
+          '<td class="col-time">' + esc(formatTaintTimestamp(proc.first_seen_at)) + '</td>' +
+          '<td class="col-time">' + esc(formatTaintTimestamp(proc.last_updated_at)) + '</td>' +
+        '</tr>'
+      );
+    }
+
+    if (historyTable) historyTable.hidden = false;
+    if (historyEmpty) historyEmpty.hidden = true;
+    historyTbody.innerHTML = rows.join('');
+  }
+
   function renderTaintView() {
+    if (state.activeMode !== 'taint') return;
+
     var summaryEl = document.getElementById('taint-summary-counts');
     var clearBtn = document.getElementById('btn-clear-all-taints');
     var procCountEl = document.getElementById('taint-processes-count');
@@ -1039,49 +1350,59 @@
     var filesTable = document.getElementById('taint-files-table');
     var filesTbody = document.getElementById('taint-files-tbody');
     var filesEmpty = document.getElementById('taint-files-empty');
-    var historyCountEl = document.getElementById('taint-history-count');
-    var historyTable = document.getElementById('taint-history-table');
-    var historyTbody = document.getElementById('taint-history-tbody');
-    var historyEmpty = document.getElementById('taint-history-empty');
 
-    if (!procTbody || !filesTbody || !historyTbody) return;
+    if (!procTbody || !filesTbody) return;
 
     var liveMap = (state.taint && state.taint.live_processes) || {};
     var liveKeys = Object.keys(liveMap);
-    var liveProcs = liveKeys.map(function (k) {
-      var p = liveMap[k] || {};
-      return Object.assign({ _key: k }, p);
-    });
+    var liveProcs = new Array(liveKeys.length);
+    for (var i = 0; i < liveKeys.length; i++) {
+      var lk = liveKeys[i];
+      var lp = liveMap[lk] || {};
+      liveProcs[i] = {
+        key: lk,
+        proc: lp,
+        ts: Date.parse(lp.last_updated_at || lp.first_seen_at || '') || 0,
+        pidNum: Number(lp.pid || lk || 0)
+      };
+    }
     liveProcs.sort(function (a, b) {
-      var ta = Date.parse(a.last_updated_at || a.first_seen_at || '') || 0;
-      var tb = Date.parse(b.last_updated_at || b.first_seen_at || '') || 0;
-      if (ta !== tb) return tb - ta;
-      return Number(b.pid || b._key || 0) - Number(a.pid || a._key || 0);
+      if (a.ts !== b.ts) return b.ts - a.ts;
+      return b.pidNum - a.pidNum;
     });
 
     var derivedMap = (state.taint && state.taint.derived_files) || {};
     var derivedKeys = Object.keys(derivedMap);
-    var derivedFiles = derivedKeys.map(function (k) {
-      var f = derivedMap[k] || {};
-      return Object.assign({ _key: k }, f);
-    });
+    var derivedFiles = new Array(derivedKeys.length);
+    for (var j = 0; j < derivedKeys.length; j++) {
+      var dk = derivedKeys[j];
+      var df = derivedMap[dk] || {};
+      derivedFiles[j] = {
+        key: dk,
+        file: df,
+        ts: Date.parse(df.created_at || '') || 0,
+        pathStr: String(df.path || dk || '')
+      };
+    }
     derivedFiles.sort(function (a, b) {
-      var ta = Date.parse(a.created_at || '') || 0;
-      var tb = Date.parse(b.created_at || '') || 0;
-      if (ta !== tb) return tb - ta;
-      return String(a.path || a._key || '').localeCompare(String(b.path || b._key || ''));
+      if (a.ts !== b.ts) return b.ts - a.ts;
+      return a.pathStr.localeCompare(b.pathStr);
     });
 
-    var history = Array.isArray(state.taint && state.taint.historical_processes) ? state.taint.historical_processes.slice().reverse() : [];
+    var historyCount = Array.isArray(state.taint && state.taint.historical_processes) ? state.taint.historical_processes.length : 0;
 
     if (summaryEl) {
       summaryEl.innerHTML =
         '<span class="meta-chip">Live Processes: ' + esc(liveProcs.length) + '</span>' +
         '<span class="meta-chip">Derived Files: ' + esc(derivedFiles.length) + '</span>' +
-        '<span class="meta-chip">History: ' + esc(history.length) + '</span>';
+        '<span class="meta-chip">History: ' + esc(historyCount) + '</span>';
     }
     if (clearBtn) {
-      clearBtn.disabled = liveProcs.length === 0 && derivedFiles.length === 0;
+      var clearPending = isActionPending('clear-all-taints');
+      setButtonLoading(clearBtn, clearPending);
+      if (!clearPending) {
+        clearBtn.disabled = liveProcs.length === 0 && derivedFiles.length === 0;
+      }
     }
 
     if (procCountEl) procCountEl.textContent = String(liveProcs.length);
@@ -1092,13 +1413,15 @@
     } else {
       if (procTable) procTable.hidden = false;
       if (procEmpty) procEmpty.hidden = true;
-      procTbody.innerHTML = liveProcs.map(function (proc) {
-        var pidVal = proc.pid !== undefined && proc.pid !== null ? proc.pid : proc._key;
+      procTbody.innerHTML = liveProcs.map(function (item) {
+        var proc = item.proc;
+        var pidVal = proc.pid !== undefined && proc.pid !== null ? proc.pid : item.key;
         var procLabel = (proc.executable || 'unknown') + ' (PID: ' + String(pidVal) + ')';
         var actor = formatActor(proc) || '-';
         var tags = formatTaintTags(proc.provider_tags);
         var reason = proc.taint_reason || '-';
         var since = formatTaintTimestamp(proc.first_seen_at || proc.last_updated_at);
+        var untaintPending = isActionPending(actionKey('untaint-process', pidVal));
         return (
           '<tr>' +
             '<td class="col-exe mono" title="' + escAttr(procLabel) + '">' + esc(procLabel) + '</td>' +
@@ -1106,7 +1429,7 @@
             '<td>' + esc(tags) + '</td>' +
             '<td title="' + escAttr(reason) + '">' + esc(reason) + '</td>' +
             '<td class="col-time">' + esc(since) + '</td>' +
-            '<td class="col-actions"><button type="button" class="btn btn-secondary btn-sm" data-action="untaint-process" data-taint-pid="' + escAttr(pidVal) + '">Untaint</button></td>' +
+            '<td class="col-actions"><button type="button" class="btn btn-secondary btn-sm' + (untaintPending ? ' is-loading' : '') + '" data-action="untaint-process" data-taint-pid="' + escAttr(pidVal) + '"' + (untaintPending ? ' disabled aria-busy="true"' : '') + '>' + (untaintPending ? renderSpinnerHTML() : '') + 'Untaint</button></td>' +
           '</tr>'
         );
       }).join('');
@@ -1120,8 +1443,9 @@
     } else {
       if (filesTable) filesTable.hidden = false;
       if (filesEmpty) filesEmpty.hidden = true;
-      filesTbody.innerHTML = derivedFiles.map(function (file) {
-        var filePath = file.path || file._key || '';
+      filesTbody.innerHTML = derivedFiles.map(function (item) {
+        var file = item.file;
+        var filePath = item.pathStr;
         var actor = formatActor({
           uid: file.created_by_uid,
           username: file.created_by_username,
@@ -1130,79 +1454,50 @@
         var createdBy = file.created_by_pid ? ('PID ' + String(file.created_by_pid) + (actor ? ' · ' + actor : '')) : (actor || '-');
         var tags = formatTaintTags(file.provider_tags);
         var reason = file.taint_reason || '-';
+        var removePending = isActionPending(actionKey('remove-derived-file', filePath));
         return (
           '<tr>' +
             '<td class="col-resource mono" title="' + escAttr(filePath) + '">' + esc(filePath) + '</td>' +
             '<td class="col-user" title="' + escAttr(createdBy) + '">' + esc(createdBy) + '</td>' +
             '<td>' + esc(tags) + '</td>' +
             '<td title="' + escAttr(reason) + '">' + esc(reason) + '</td>' +
-            '<td class="col-actions"><button type="button" class="btn btn-secondary btn-sm" data-action="remove-derived-file" data-file-path="' + escAttr(filePath) + '">Remove</button></td>' +
+            '<td class="col-actions"><button type="button" class="btn btn-secondary btn-sm' + (removePending ? ' is-loading' : '') + '" data-action="remove-derived-file" data-file-path="' + escAttr(filePath) + '"' + (removePending ? ' disabled aria-busy="true"' : '') + '>' + (removePending ? renderSpinnerHTML() : '') + 'Remove</button></td>' +
           '</tr>'
         );
       }).join('');
     }
 
-    if (historyCountEl) historyCountEl.textContent = String(history.length);
-    if (!history.length) {
-      if (historyTable) historyTable.hidden = true;
-      if (historyEmpty) historyEmpty.hidden = false;
-      historyTbody.innerHTML = '';
-    } else {
-      if (historyTable) historyTable.hidden = false;
-      if (historyEmpty) historyEmpty.hidden = true;
-      historyTbody.innerHTML = history.map(function (proc) {
-        var pidVal = proc.pid !== undefined && proc.pid !== null ? proc.pid : '';
-        var procLabel = (proc.executable || 'unknown') + (pidVal !== '' ? (' (PID: ' + String(pidVal) + ')') : '');
-        var actor = formatActor(proc) || '-';
-        var tags = formatTaintTags(proc.provider_tags);
-        var reason = proc.taint_reason || '-';
-        return (
-          '<tr>' +
-            '<td class="col-exe mono" title="' + escAttr(procLabel) + '">' + esc(procLabel) + '</td>' +
-            '<td class="col-user">' + esc(actor) + '</td>' +
-            '<td>' + esc(tags) + '</td>' +
-            '<td title="' + escAttr(reason) + '">' + esc(reason) + '</td>' +
-            '<td class="col-time">' + esc(formatTaintTimestamp(proc.first_seen_at)) + '</td>' +
-            '<td class="col-time">' + esc(formatTaintTimestamp(proc.last_updated_at)) + '</td>' +
-          '</tr>'
-        );
-      }).join('');
-    }
+    renderTaintHistory();
   }
 
   // ── Watchlist Accordion ──
 
   var SECTION_META = {
-    files: { icon: '\uD83D\uDCC4', label: 'Files', accent: '#58a6ff', keyField: 'path', placeholder: '~/.ssh/id_ed25519' },
-    network: { icon: '\uD83C\uDF10', label: 'Network', accent: '#bc8cff', keyField: 'destination', placeholder: 'api.openai.com:443' },
-    executables: { icon: '\u2699\uFE0F', label: 'Executables', accent: '#d29922', keyField: 'path', placeholder: '/usr/bin/curl' }
+    files: { icon: '\uD83D\uDCC4', label: 'Files', keyField: 'path', placeholder: '~/.ssh/id_ed25519' },
+    network: { icon: '\uD83C\uDF10', label: 'Network', keyField: 'destination', placeholder: 'api.openai.com:443' },
+    executables: { icon: '\u2699\uFE0F', label: 'Executables', keyField: 'path', placeholder: '/usr/bin/curl' }
   };
 
-  function filterEntries(entries, section) {
+  function entryMatchesCurrentFilter(section, entry, query, filter) {
     var meta = SECTION_META[section];
-    var query = state.searchQuery.toLowerCase();
-    var filter = state.searchFilter;
+    var q = query !== undefined ? query : state.searchQuery.toLowerCase();
+    var f = filter !== undefined ? filter : state.searchFilter;
 
-    return entries.filter(function (entry) {
-      // Apply has-rules / no-rules filter
-      var ruleCount = (entry.rules || []).length;
-      if (filter === 'has-rules' && ruleCount === 0) return false;
-      if (filter === 'no-rules' && ruleCount > 0) return false;
+    var ruleCount = (entry.rules || []).length;
+    if (f === 'has-rules' && ruleCount === 0) return false;
+    if (f === 'no-rules' && ruleCount > 0) return false;
 
-      // Apply text search
-      if (!query) return true;
-      var key = (entry[meta.keyField] || '').toLowerCase();
-      if (key.indexOf(query) !== -1) return true;
+    if (!q) return true;
+    var key = (entry[meta.keyField] || '').toLowerCase();
+    if (key.indexOf(q) !== -1) return true;
 
-      // Search in rules
-      var rules = entry.rules || [];
-      for (var i = 0; i < rules.length; i++) {
-        var r = rules[i];
-        var hay = (r.executable || '') + ' ' + (r.resource || '') + ' ' + (r.decision || '');
-        if (hay.toLowerCase().indexOf(query) !== -1) return true;
-      }
-      return false;
-    });
+    var rules = entry.rules || [];
+    for (var i = 0; i < rules.length; i++) {
+      var r = rules[i];
+      var hay = (r.executable || '') + ' ' + (r.resource || '') + ' ' + (r.decision || '');
+      if (hay.toLowerCase().indexOf(q) !== -1) return true;
+    }
+    return false;
   }
 
   function cloneData(value) {
@@ -1213,10 +1508,6 @@
     var meta = SECTION_META[section];
     if (!meta || !entry) return '';
     return String(entry[meta.keyField] || '');
-  }
-
-  function entryMatchesCurrentFilter(section, entry) {
-    return filterEntries([entry], section).length > 0;
   }
 
   function findEntryRecord(section, entryId) {
@@ -1347,12 +1638,34 @@
     renderWatchlistAccordion();
   }
 
+  function applyPendingDeleteFadeClass(pending) {
+    var container = document.getElementById('wl-accordion');
+    if (!container || !pending) return;
+    if (pending.ruleId) {
+      var ruleCard = container.querySelector('.wl-rule-card[data-pending-rule-id="' + cssEscape(pending.ruleId) + '"]');
+      if (ruleCard) ruleCard.classList.add('wl-pending-delete-fading');
+      return;
+    }
+    if (pending.entryId) {
+      var row = container.querySelector('.wl-entry-row[data-entry-id="' + cssEscape(pending.entryId) + '"]');
+      if (row) {
+        row.classList.add('wl-pending-delete-fading');
+        var next = row.nextElementSibling;
+        if (next && next.classList.contains('wl-rules-panel')) {
+          next.querySelectorAll('.wl-rule-card').forEach(function (card) {
+            card.classList.add('wl-pending-delete-fading');
+          });
+        }
+      }
+    }
+  }
+
   function schedulePendingDelete(pending, onExpire) {
     clearScheduledPendingDelete(pending);
     pending.isFading = false;
     pending.fadeTimer = window.setTimeout(function () {
       pending.isFading = true;
-      renderWatchlistAccordion();
+      applyPendingDeleteFadeClass(pending);
     }, Math.max(PENDING_DELETE_MS - PENDING_DELETE_FADE_MS, 0));
     pending.removeTimer = window.setTimeout(onExpire, PENDING_DELETE_MS);
   }
@@ -1462,6 +1775,8 @@
     var attrs = ' class="' + cardClass + '" data-decision="' + esc(d) + '"';
     if (!pendingDelete && !entryPendingDelete) {
       attrs += ' data-rule-id="' + esc(rule.id) + '" draggable="true"';
+    } else if (pendingDelete) {
+      attrs += ' data-pending-rule-id="' + escAttr(rule.id) + '"';
     }
 
     var html =
@@ -1486,7 +1801,8 @@
     if (!entryPendingDelete) {
       html += '<div class="wl-rule-actions">';
       if (pendingDelete) {
-        html += '<button type="button" class="wl-rule-action-btn wl-rule-action-btn-undo" data-action="undo-delete-rule" data-rule-id="' + escAttr(rule.id) + '">Undo</button>';
+        var restoringRule = !!pendingDelete.restoring;
+        html += '<button type="button" class="wl-rule-action-btn wl-rule-action-btn-undo' + (restoringRule ? ' is-loading' : '') + '" data-action="undo-delete-rule" data-rule-id="' + escAttr(rule.id) + '"' + (restoringRule ? ' disabled aria-busy="true"' : '') + '>' + (restoringRule ? renderSpinnerHTML() : '') + 'Undo</button>';
       } else {
         html += '<button type="button" class="wl-rule-action-btn" data-action="edit-rule" data-section="' + escAttr(section) + '" data-entry-id="' + escAttr(entryId) + '" data-rule-id="' + escAttr(rule.id) + '">Edit</button>';
         html += '<button type="button" class="wl-rule-action-btn wl-rule-action-btn-delete" data-action="delete-rule" data-rule-id="' + escAttr(rule.id) + '">Del</button>';
@@ -1553,7 +1869,6 @@
   }
 
   function renderWatchlistEntry(section, entry, pendingDelete) {
-    var meta = SECTION_META[section];
     var entryId = entry.id || '';
     var entryKey = entryIdentityValue(section, entry);
     var rules = entry.rules || [];
@@ -1577,7 +1892,8 @@
     html += '<div class="wl-rule-badges">' + renderRuleBadges(rules) + '</div>';
 
     if (pendingDelete) {
-      html += '<button type="button" class="wl-entry-delete wl-entry-delete-undo" data-action="undo-delete-entry" data-entry-id="' + escAttr(entryId) + '" title="Restore entry">Undo</button>';
+      var restoringEntry = !!pendingDelete.restoring;
+      html += '<button type="button" class="wl-entry-delete wl-entry-delete-undo' + (restoringEntry ? ' is-loading' : '') + '" data-action="undo-delete-entry" data-entry-id="' + escAttr(entryId) + '" title="Restore entry"' + (restoringEntry ? ' disabled aria-busy="true"' : '') + '>' + (restoringEntry ? renderSpinnerHTML() : '') + 'Undo</button>';
     } else {
       html += '<button type="button" class="wl-entry-delete" data-action="delete-entry" data-section="' + escAttr(section) + '" data-entry-id="' + escAttr(entryId) + '" title="Remove entry">&#x2715;</button>';
     }
@@ -1596,18 +1912,20 @@
     var html = '';
 
     var sectionOrder = ['files', 'network', 'executables'];
+    var searchQueryLower = state.searchQuery.toLowerCase();
+    var searchFilter = state.searchFilter;
+    var pendingEntryIDs = Object.keys(state.pendingDeletes.entries);
     for (var s = 0; s < sectionOrder.length; s++) {
       var section = sectionOrder[s];
       var meta = SECTION_META[section];
       var entries = state.watchlist[section] || [];
       var displayEntries = [];
-      var pendingEntryIDs = Object.keys(state.pendingDeletes.entries);
       var renderedEntryIDs = {};
       var isOpen = !state.collapsedSections[section];
 
       for (var i = 0; i < entries.length; i++) {
         var entry = entries[i];
-        if (!entryMatchesCurrentFilter(section, entry)) continue;
+        if (!entryMatchesCurrentFilter(section, entry, searchQueryLower, searchFilter)) continue;
         displayEntries.push({
           entry: entry,
           pendingDelete: state.pendingDeletes.entries[entry.id] || null,
@@ -1621,7 +1939,7 @@
         if (!pendingEntry || pendingEntry.section !== section || renderedEntryIDs[pendingEntry.entryId]) {
           continue;
         }
-        if (!entryMatchesCurrentFilter(section, pendingEntry.snapshot)) continue;
+        if (!entryMatchesCurrentFilter(section, pendingEntry.snapshot, searchQueryLower, searchFilter)) continue;
         displayEntries.push({
           entry: pendingEntry.snapshot,
           pendingDelete: pendingEntry,
@@ -1687,13 +2005,14 @@
     container.innerHTML = state.mutedAlerts.map(function (rule) {
       var res = mutedAlertResource(rule);
       var target = res.value ? ((res.type ? res.type + ': ' : '') + res.value) : '';
+      var unsilencePending = isActionPending(actionKey('unsilence-muted', rule.id || ''));
       return (
         '<div class="muted-alert-item">' +
           '<div class="muted-alert-copy">' +
             '<strong>' + esc(rule.executable || '') + '</strong>' +
             '<span>' + esc(target) + '</span>' +
           '</div>' +
-          '<button type="button" class="btn btn-secondary" data-action="unsilence-muted" data-id="' + escAttr(rule.id || '') + '">Unsilence</button>' +
+          '<button type="button" class="btn btn-secondary' + (unsilencePending ? ' is-loading' : '') + '" data-action="unsilence-muted" data-id="' + escAttr(rule.id || '') + '"' + (unsilencePending ? ' disabled aria-busy="true"' : '') + '>' + (unsilencePending ? renderSpinnerHTML() : '') + 'Unsilence</button>' +
         '</div>'
       );
     }).join('');
@@ -1711,174 +2030,296 @@
   }
 
   function renderAuditTable() {
+    if (state.activeMode !== 'audit') return;
+
     var tbody = document.getElementById('audit-tbody');
     if (!tbody) return;
 
     var table = document.getElementById('audit-table');
     var empty = document.getElementById('audit-empty');
+    var pagination = document.getElementById('audit-pagination');
     var search = String(document.getElementById('audit-search').value || '').toLowerCase();
     var decisionFilter = String(document.getElementById('audit-filter-decision').value || '').toLowerCase();
 
-    var filtered = state.allEvents.filter(function (event) {
-      if (decisionFilter && !liveDecisionMatches(event, decisionFilter)) return false;
-      if (!search) return true;
-
-      var hay =
-        eventExecutable(event) + ' ' +
-        formatResource(event) + ' ' +
-        String(event.decision || '') + ' ' +
-        String(event.taint_reason || '') + ' ' +
-        String((event.provider_tags || []).join(' ')) + ' ' +
-        String(formatActor(event) || '');
-      return hay.toLowerCase().indexOf(search) !== -1;
-    });
+    var filtered;
+    if (!search && !decisionFilter) {
+      filtered = state.allEvents;
+    } else {
+      filtered = state.allEvents.filter(function (event) {
+        if (decisionFilter && !liveDecisionMatches(event, decisionFilter)) return false;
+        if (!search) return true;
+        return eventSearchText(event).indexOf(search) !== -1;
+      });
+    }
 
     if (!filtered.length) {
       table.hidden = true;
       empty.hidden = false;
       empty.textContent = state.allEvents.length ? 'No matching historical events' : 'No events recorded yet';
+      if (pagination) pagination.hidden = true;
+      tbody.innerHTML = '';
       return;
     }
 
+    var visible = filtered.slice(0, state.auditVisibleLimit);
     table.hidden = false;
     empty.hidden = true;
-    tbody.innerHTML = filtered.map(function (event) {
+    tbody.innerHTML = visible.map(function (event) {
       var taint = event.tainted ? ((event.provider_tags && event.provider_tags.length) ? event.provider_tags.join(', ') : (event.taint_reason || 'tainted')) : 'clean';
+      var exe = displayEventExecutable(event);
+      var res = displayEventResource(event);
       return (
         '<tr>' +
-          '<td class="col-time">' + esc(event.timestamp ? new Date(event.timestamp).toLocaleString() : '') + '</td>' +
-          '<td class="col-exe" title="' + esc(displayEventExecutable(event)) + '">' + esc(displayEventExecutable(event)) + '</td>' +
+          '<td class="col-time">' + esc(formatDateTime(event.timestamp)) + '</td>' +
+          '<td class="col-exe" title="' + escAttr(exe) + '">' + esc(exe) + '</td>' +
           '<td class="col-user">' + esc(formatActor(event)) + '</td>' +
-          '<td class="col-resource" title="' + esc(displayEventResource(event)) + '">' + esc(displayEventResource(event)) + '</td>' +
-          '<td title="' + esc(taint) + '">' + esc(taint) + '</td>' +
+          '<td class="col-resource" title="' + escAttr(res) + '">' + esc(res) + '</td>' +
+          '<td title="' + escAttr(taint) + '">' + esc(taint) + '</td>' +
           '<td><span class="decision ' + decisionClass(event.decision) + '">' + esc(String(event.decision || 'pending')) + '</span></td>' +
           '<td>' + auditStateLabel(event) + '</td>' +
           '<td class="audit-row-focus"><button type="button" class="btn btn-secondary" data-action="focus-audit-event" data-event-id="' + escAttr(event.id || '') + '">Focus</button></td>' +
         '</tr>'
       );
     }).join('');
+
+    if (pagination) {
+      if (filtered.length > visible.length) {
+        var remaining = filtered.length - visible.length;
+        var nextBatch = Math.min(AUDIT_PAGE_SIZE, remaining);
+        pagination.hidden = false;
+        pagination.innerHTML =
+          '<span>Showing ' + esc(visible.length) + ' of ' + esc(filtered.length) + ' events</span>' +
+          '<button type="button" class="btn btn-secondary btn-sm" data-action="audit-load-more">Load more (+' + esc(nextBatch) + ')</button>';
+      } else {
+        pagination.hidden = true;
+        pagination.innerHTML = '';
+      }
+    }
   }
 
   // ── Data loading ──
 
-  function loadEvents() {
-    return fetch('/api/events', { headers: authHeaders() })
-      .then(function (response) {
-        return ensureOkResponse(response, 'Failed to load events.');
-      })
-      .then(function (response) {
-        return response.json();
-      })
-      .then(function (data) {
-        state.allEvents = Array.isArray(data) ? data.slice().reverse().slice(0, MAX_STORED_EVENTS) : [];
-        if (!findEventById(state.selectedEventId)) {
-          state.selectedEventId = state.allEvents.length ? state.allEvents[0].id : '';
-        }
-        renderLiveLog();
-        renderPoliciesWorkspace();
-        renderAuditTable();
-      })
-      .catch(function (err) {
-        handleRequestFailure(err);
-        renderLiveLog();
-        renderAuditTable();
-      });
+  function renderAllVisibleViews() {
+    renderLiveLog();
+    if (state.activeMode === 'policies') {
+      renderPoliciesWorkspace();
+    } else if (state.activeMode === 'audit') {
+      renderAuditTable();
+    } else if (state.activeMode === 'taint') {
+      renderTaintView();
+    }
   }
 
-  function loadMutedAlerts() {
-    return fetch('/api/muted-alerts', { headers: authHeaders() })
-      .then(function (response) {
-        return ensureOkResponse(response, 'Failed to load muted alerts.');
-      })
-      .then(function (response) {
-        return response.json();
-      })
-      .then(function (data) {
-        state.mutedAlerts = Array.isArray(data) ? data : [];
-        renderLiveLog();
-        renderPoliciesWorkspace();
-        renderAuditTable();
-      })
-      .catch(function (err) {
-        handleRequestFailure(err);
-        var list = document.getElementById('muted-alerts-list');
-        if (list) {
-          list.innerHTML = '<div class="empty-state">' + esc(errorMessageForUser(err, 'Failed to load muted alerts')) + '</div>';
-        }
-      });
+  function pruneExpandedEntries() {
+    var validIDs = {};
+    var sections = ['files', 'network', 'executables'];
+    for (var s = 0; s < sections.length; s++) {
+      var entries = state.watchlist[sections[s]] || [];
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i] && entries[i].id) validIDs[entries[i].id] = true;
+      }
+    }
+    var expandedKeys = Object.keys(state.expandedEntries);
+    for (var k = 0; k < expandedKeys.length; k++) {
+      var id = expandedKeys[k];
+      if (!validIDs[id] && !state.pendingDeletes.entries[id]) {
+        delete state.expandedEntries[id];
+      }
+    }
   }
 
-  function loadSettings() {
-    return fetch('/api/settings', { headers: authHeaders() })
-      .then(function (response) {
-        return ensureOkResponse(response, 'Failed to load watchlist.');
-      })
-      .then(function (response) {
-        return response.json();
-      })
-      .then(applySettingsSnapshot)
-      .catch(function (err) {
-        handleRequestFailure(err);
-        setWatchlistStatus(errorMessageForUser(err, 'Failed to load watchlist'), 'error');
-      });
+  function loadEvents(opts) {
+    var silent = !!(opts && opts.silent);
+    if (!inFlightLoads.events) {
+      inFlightLoads.events = fetch('/api/events', { headers: authHeaders() })
+        .then(function (response) {
+          return ensureOkResponse(response, 'Failed to load events.');
+        })
+        .then(function (response) {
+          return response.json();
+        })
+        .then(function (data) {
+          state.allEvents = Array.isArray(data) ? data.slice().reverse().slice(0, MAX_STORED_EVENTS) : [];
+          rebuildEventIndex();
+          if (!findEventById(state.selectedEventId)) {
+            state.selectedEventId = state.allEvents.length ? state.allEvents[0].id : '';
+          }
+          inFlightLoads.events = null;
+          return true;
+        })
+        .catch(function (err) {
+          inFlightLoads.events = null;
+          handleRequestFailure(err);
+          return false;
+        });
+    }
+    return inFlightLoads.events.then(function (ok) {
+      if (!silent) {
+        renderLiveLog();
+        if (ok && state.activeMode === 'policies') renderPoliciesWorkspace();
+        renderAuditTable();
+      }
+      return ok;
+    });
+  }
+
+  function loadMutedAlerts(opts) {
+    var silent = !!(opts && opts.silent);
+    if (!inFlightLoads.mutedAlerts) {
+      inFlightLoads.mutedAlerts = fetch('/api/muted-alerts', { headers: authHeaders() })
+        .then(function (response) {
+          return ensureOkResponse(response, 'Failed to load muted alerts.');
+        })
+        .then(function (response) {
+          return response.json();
+        })
+        .then(function (data) {
+          state.mutedAlerts = Array.isArray(data) ? data : [];
+          rulesVersion += 1;
+          inFlightLoads.mutedAlerts = null;
+          return true;
+        })
+        .catch(function (err) {
+          inFlightLoads.mutedAlerts = null;
+          handleRequestFailure(err);
+          var list = document.getElementById('muted-alerts-list');
+          if (list) {
+            list.innerHTML = '<div class="empty-state">' + esc(errorMessageForUser(err, 'Failed to load muted alerts')) + '</div>';
+          }
+          return false;
+        });
+    }
+    return inFlightLoads.mutedAlerts.then(function (ok) {
+      if (!silent && ok) {
+        renderLiveLog();
+        if (state.activeMode === 'policies') renderPoliciesWorkspace();
+        renderAuditTable();
+      }
+      return ok;
+    });
+  }
+
+  function loadSettings(opts) {
+    var silent = !!(opts && opts.silent);
+    if (!inFlightLoads.settings) {
+      inFlightLoads.settings = fetch('/api/settings', { headers: authHeaders() })
+        .then(function (response) {
+          return ensureOkResponse(response, 'Failed to load watchlist.');
+        })
+        .then(function (response) {
+          return response.json();
+        })
+        .then(function (data) {
+          inFlightLoads.settings = null;
+          return data;
+        })
+        .catch(function (err) {
+          inFlightLoads.settings = null;
+          handleRequestFailure(err);
+          setWatchlistStatus(errorMessageForUser(err, 'Failed to load watchlist'), 'error');
+          return null;
+        });
+    }
+    return inFlightLoads.settings.then(function (data) {
+      if (data) {
+        applySettingsSnapshot(data, { silent: silent });
+      }
+      return data;
+    });
   }
 
   function applySettingsSnapshot(data) {
-    state.settingsLoaded = true;
+    var opts = arguments[1];
+    var silent = !!(opts && opts.silent);
     state.watchlist = data && data.watchlist ? data.watchlist : { files: [], network: [], executables: [] };
     state.watchlistText = (data && data.watchlist_text) || '';
     setEnforcementUI(!!(data && data.enforcement_paused));
     if (!state.watchlistDirty) state.watchlistDraft = state.watchlistText;
     var watchlistInput = document.getElementById('watchlist-input');
     if (watchlistInput && !state.watchlistDirty) watchlistInput.value = state.watchlistDraft;
-    renderWatchlistAccordion();
-    renderLiveLog();
-    renderAuditTable();
+    rulesVersion += 1;
+    pruneExpandedEntries();
+    if (!silent) {
+      if (state.activeMode === 'policies') renderWatchlistAccordion();
+      renderLiveLog();
+      renderAuditTable();
+    }
   }
 
   function refreshRulesData() {
     return Promise.all([loadMutedAlerts(), loadSettings()]);
   }
 
-  function loadTaint() {
-    return fetch('/api/taint', { headers: authHeaders() })
-      .then(function (response) {
-        return ensureOkResponse(response, 'Failed to load taint state.');
-      })
-      .then(function (response) {
-        return response.json();
-      })
-      .then(applyTaintSnapshot)
-      .catch(function (err) {
-        handleRequestFailure(err);
-      });
+  function loadTaint(opts) {
+    var silent = !!(opts && opts.silent);
+    if (!inFlightLoads.taint) {
+      inFlightLoads.taint = fetch('/api/taint', { headers: authHeaders() })
+        .then(function (response) {
+          return ensureOkResponse(response, 'Failed to load taint state.');
+        })
+        .then(function (response) {
+          return response.json();
+        })
+        .then(function (data) {
+          inFlightLoads.taint = null;
+          return data;
+        })
+        .catch(function (err) {
+          inFlightLoads.taint = null;
+          handleRequestFailure(err);
+          return null;
+        });
+    }
+    return inFlightLoads.taint.then(function (data) {
+      if (data) {
+        applyTaintSnapshot(data, { silent: silent });
+      }
+      return data;
+    });
   }
 
-  function applyTaintSnapshot(data) {
+  function applyTaintSnapshot(data, opts) {
+    var silent = !!(opts && opts.silent);
     var next = data && typeof data === 'object' ? data : {};
     state.taint = {
-      boot_id: next.boot_id || '',
       live_processes: (next.live_processes && typeof next.live_processes === 'object') ? next.live_processes : {},
       derived_files: (next.derived_files && typeof next.derived_files === 'object') ? next.derived_files : {},
       historical_processes: Array.isArray(next.historical_processes) ? next.historical_processes : []
     };
     updateTaintBadge();
-    renderTaintView();
-    renderPolicyFocusPanel();
+    if (!silent) {
+      renderTaintView();
+      if (state.activeMode === 'policies') renderPolicyFocusPanel();
+    }
+  }
+
+  function loadInitialData() {
+    return Promise.all([
+      loadEvents({ silent: true }),
+      loadMutedAlerts({ silent: true }),
+      loadSettings({ silent: true }),
+      loadTaint({ silent: true })
+    ]).then(function () {
+      renderAllVisibleViews();
+    });
   }
 
   function scheduleLiveUpdate() {
     if (liveUpdateFrame) return;
     if (typeof window.requestAnimationFrame !== 'function') {
+      var refreshFocusSync = liveUpdateFocusDirty;
+      liveUpdateFocusDirty = false;
       renderLiveLog();
-      renderPolicyFocusPanel();
+      if (state.activeMode === 'policies' && refreshFocusSync) renderPolicyFocusPanel();
       if (state.activeMode === 'audit') renderAuditTable();
       return;
     }
     liveUpdateFrame = window.requestAnimationFrame(function () {
       liveUpdateFrame = 0;
+      var refreshFocus = liveUpdateFocusDirty;
+      liveUpdateFocusDirty = false;
       renderLiveLog();
-      renderPolicyFocusPanel();
+      if (state.activeMode === 'policies' && refreshFocus) renderPolicyFocusPanel();
       if (state.activeMode === 'audit') renderAuditTable();
     });
   }
@@ -1891,19 +2332,31 @@
       return;
     }
 
+    if (reconnectTimer) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (activeWS) {
+      try { activeWS.close(); } catch (_err) {}
+      activeWS = null;
+    }
+
     setBackendState('connecting');
     var proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
     var url = proto + '://' + window.location.host + '/api/events/ws';
     var ws = new WebSocket(url);
+    activeWS = ws;
     var opened = false;
     var authenticated = false;
 
     ws.addEventListener('open', function () {
+      if (ws !== activeWS) return;
       opened = true;
       ws.send(JSON.stringify({ type: 'auth', token: TOKEN }));
     });
 
     ws.addEventListener('message', function (evt) {
+      if (ws !== activeWS) return;
       var msg;
       try { msg = JSON.parse(evt.data); } catch (e) { return; }
 
@@ -1911,52 +2364,60 @@
         authenticated = true;
         setBackendState('connected');
         if (wsHasConnectedOnce) {
-          loadEvents();
-          loadSettings();
-          loadMutedAlerts();
-          loadTaint();
+          loadInitialData();
         }
         wsHasConnectedOnce = true;
         return;
       }
       if (!authenticated) return;
 
+      function noteIncomingEventSelection(ev) {
+        if (!ev || !ev.id) return;
+        if (!state.selectedEventId) {
+          state.selectedEventId = ev.id;
+          liveUpdateFocusDirty = true;
+        } else if (ev.id === state.selectedEventId) {
+          liveUpdateFocusDirty = true;
+        }
+      }
+
       if (msg.type === 'prompt' && msg.data && msg.data.event) {
         upsertEventRecord(msg.data.event);
-        if (!state.selectedEventId && msg.data.event.id) state.selectedEventId = msg.data.event.id;
+        noteIncomingEventSelection(msg.data.event);
         scheduleLiveUpdate();
       } else if (msg.type === 'event' && msg.data) {
         upsertEventRecord(msg.data);
-        if (!state.selectedEventId && msg.data.id) state.selectedEventId = msg.data.id;
+        noteIncomingEventSelection(msg.data);
         scheduleLiveUpdate();
       } else if (msg.type === 'event_update' && msg.data) {
         upsertEventRecord(msg.data);
-        if (!state.selectedEventId && msg.data.id) state.selectedEventId = msg.data.id;
+        noteIncomingEventSelection(msg.data);
         refreshRulesData();
         loadTaint();
-        renderLiveLog();
-        renderPolicyFocusPanel();
-        if (state.activeMode === 'audit') renderAuditTable();
+        scheduleLiveUpdate();
       } else if (msg.type === 'settings_update' && msg.data) {
         applySettingsSnapshot(msg.data);
-        renderPolicyFocusPanel();
+        if (state.activeMode === 'policies') renderPolicyFocusPanel();
       } else if (msg.type === 'taint_update' && msg.data) {
         applyTaintSnapshot(msg.data);
       }
     });
 
     ws.addEventListener('close', function (evt) {
+      if (ws !== activeWS) return;
+      activeWS = null;
       if (opened && !authenticated && TOKEN && evt && evt.code === 1008) {
         setBackendState('unauthorized');
         return;
       }
       if (backendState !== 'unauthorized') {
         setBackendState('offline');
-        window.setTimeout(connectWS, 2000);
+        reconnectTimer = window.setTimeout(connectWS, 2000);
       }
     });
 
     ws.addEventListener('error', function () {
+      if (ws !== activeWS) return;
       if (backendState !== 'unauthorized') {
         setBackendState('offline');
       }
@@ -1972,7 +2433,13 @@
   }
 
   function toggleEnforcementPaused() {
+    var key = 'toggle-enforcement';
+    if (isActionPending(key)) return;
     var next = !state.enforcementPaused;
+    var toggle = document.getElementById('enforcement-toggle');
+    beginPendingAction(key, next ? 'Pausing enforcement...' : 'Resuming enforcement...');
+    setButtonLoading(toggle, true);
+
     fetch('/api/settings', {
       method: 'PUT',
       headers: jsonHeaders(),
@@ -1985,10 +2452,14 @@
         return response.json();
       })
       .then(function (data) {
+        endPendingAction(key);
+        setButtonLoading(toggle, false);
         applySettingsSnapshot(data);
         setWorkspaceFlash(next ? 'Enforcement paused. Events still log, but rules are not enforced.' : 'Enforcement resumed.', 'success');
       })
       .catch(function (err) {
+        endPendingAction(key);
+        setButtonLoading(toggle, false);
         handleRequestFailure(err);
         setWorkspaceFlash(errorMessageForUser(err, 'Failed to update enforcement state.'), 'error');
       });
@@ -2043,7 +2514,13 @@
     });
   };
 
-  function withEventAction(eventId, path, successMessage, afterSuccess) {
+  function withEventAction(eventId, path, successMessage, afterSuccess, pendingActionName, pendingLabel) {
+    var key = actionKey(pendingActionName || path, eventId);
+    if (isActionPending(key)) return;
+    beginPendingAction(key, pendingLabel || 'Applying action...');
+    renderLiveLog();
+    renderPolicyFocusPanel();
+
     fetch('/api/events/' + encodeURIComponent(eventId) + path, {
       method: 'POST',
       headers: jsonHeaders(),
@@ -2053,10 +2530,14 @@
         return ensureOkResponse(response, 'Action failed.');
       })
       .then(function () {
+        endPendingAction(key);
         setWorkspaceFlash(successMessage, 'success');
         if (afterSuccess) afterSuccess();
       })
       .catch(function (err) {
+        endPendingAction(key);
+        renderLiveLog();
+        renderPolicyFocusPanel();
         handleRequestFailure(err);
         setWorkspaceFlash(errorMessageForUser(err, 'Action failed.'), 'error');
       });
@@ -2069,7 +2550,7 @@
       renderLiveLog();
       renderPoliciesWorkspace();
       renderAuditTable();
-    });
+    }, 'allow-event', 'Allowing future...');
   };
 
   window.trustEventPolicy = function (eventId) {
@@ -2080,7 +2561,7 @@
       renderLiveLog();
       renderPoliciesWorkspace();
       renderAuditTable();
-    });
+    }, 'trust-event', 'Allowing & trusting...');
   };
 
   window.denyEventPolicy = function (eventId) {
@@ -2090,10 +2571,16 @@
       renderLiveLog();
       renderPoliciesWorkspace();
       renderAuditTable();
-    });
+    }, 'deny-event', 'Denying future...');
   };
 
   window.untaintProcess = function (pid) {
+    var key = actionKey('untaint-process', pid);
+    if (isActionPending(key)) return;
+    beginPendingAction(key, 'Untainting PID ' + pid + '...');
+    renderTaintView();
+    renderPolicyFocusPanel();
+
     fetch('/api/taint/processes/' + encodeURIComponent(pid), {
       method: 'DELETE',
       headers: authHeaders()
@@ -2102,16 +2589,25 @@
         return ensureOkResponse(response, 'Failed to untaint process.');
       })
       .then(function () {
+        endPendingAction(key);
         setWorkspaceFlash('Untainted PID ' + pid + '.', 'success');
         return loadTaint();
       })
       .catch(function (err) {
+        endPendingAction(key);
+        renderTaintView();
+        renderPolicyFocusPanel();
         handleRequestFailure(err);
         setWorkspaceFlash(errorMessageForUser(err, 'Failed to untaint process.'), 'error');
       });
   };
 
   window.removeDerivedFile = function (path) {
+    var key = actionKey('remove-derived-file', path);
+    if (isActionPending(key)) return;
+    beginPendingAction(key, 'Removing derived file...');
+    renderTaintView();
+
     fetch('/api/taint/files?path=' + encodeURIComponent(path), {
       method: 'DELETE',
       headers: authHeaders()
@@ -2120,16 +2616,24 @@
         return ensureOkResponse(response, 'Failed to remove derived file.');
       })
       .then(function () {
+        endPendingAction(key);
         setWorkspaceFlash('Removed derived watched file.', 'success');
         return loadTaint();
       })
       .catch(function (err) {
+        endPendingAction(key);
+        renderTaintView();
         handleRequestFailure(err);
         setWorkspaceFlash(errorMessageForUser(err, 'Failed to remove derived file.'), 'error');
       });
   };
 
   window.clearAllTaints = function () {
+    var key = 'clear-all-taints';
+    if (isActionPending(key)) return;
+    beginPendingAction(key, 'Clearing all taints...');
+    renderTaintView();
+
     fetch('/api/taint/clear', {
       method: 'POST',
       headers: jsonHeaders(),
@@ -2139,10 +2643,13 @@
         return ensureOkResponse(response, 'Failed to clear taints.');
       })
       .then(function () {
+        endPendingAction(key);
         setWorkspaceFlash('Cleared all live taints and derived files.', 'success');
         return loadTaint();
       })
       .catch(function (err) {
+        endPendingAction(key);
+        renderTaintView();
         handleRequestFailure(err);
         setWorkspaceFlash(errorMessageForUser(err, 'Failed to clear taints.'), 'error');
       });
@@ -2154,7 +2661,7 @@
       renderLiveLog();
       renderPoliciesWorkspace();
       renderAuditTable();
-    });
+    }, 'ack-event', 'Acknowledging...');
   };
 
   window.muteEventAlert = function (eventId) {
@@ -2164,10 +2671,17 @@
       renderLiveLog();
       renderPoliciesWorkspace();
       renderAuditTable();
-    });
+    }, 'mute-event', 'Muting alert...');
   };
 
   window.unsilenceMutedAlert = function (ruleId) {
+    var key = actionKey('unsilence-muted', ruleId);
+    if (isActionPending(key)) return;
+    beginPendingAction(key, 'Unsilencing alert...');
+    renderLiveLog();
+    renderPolicyFocusPanel();
+    renderMutedAlerts();
+
     fetch('/api/muted-alerts?id=' + encodeURIComponent(ruleId), {
       method: 'DELETE',
       headers: authHeaders()
@@ -2176,10 +2690,15 @@
         return ensureOkResponse(response, 'Failed to unsilence muted alert.');
       })
       .then(function () {
+        endPendingAction(key);
         setWorkspaceFlash('Muted alert removed.', 'success');
         loadMutedAlerts();
       })
       .catch(function (err) {
+        endPendingAction(key);
+        renderLiveLog();
+        renderPolicyFocusPanel();
+        renderMutedAlerts();
         handleRequestFailure(err);
         setWorkspaceFlash(errorMessageForUser(err, 'Failed to unsilence muted alert.'), 'error');
       });
@@ -2199,12 +2718,41 @@
   };
 
   window.toggleWatchlistEntry = function (entryId) {
-    if (state.expandedEntries[entryId]) {
-      delete state.expandedEntries[entryId];
-    } else {
+    var expanding = !state.expandedEntries[entryId];
+    if (expanding) {
       state.expandedEntries[entryId] = true;
+    } else {
+      delete state.expandedEntries[entryId];
     }
-    renderWatchlistAccordion();
+
+    var container = document.getElementById('wl-accordion');
+    var row = container ? container.querySelector('.wl-entry-row[data-entry-id="' + cssEscape(entryId) + '"]') : null;
+    if (!row) {
+      renderWatchlistAccordion();
+      return;
+    }
+
+    row.classList.toggle('expanded', expanding);
+    var existingPanel = row.nextElementSibling;
+    if (existingPanel && existingPanel.classList.contains('wl-rules-panel')) {
+      existingPanel.parentNode.removeChild(existingPanel);
+    }
+
+    if (expanding) {
+      var sectionEl = row.closest ? row.closest('.wl-section') : null;
+      var section = (sectionEl && sectionEl.dataset && sectionEl.dataset.section) || '';
+      var pendingDelete = state.pendingDeletes.entries[entryId] || null;
+      var entry = pendingDelete ? pendingDelete.snapshot : null;
+      if (!entry && section) {
+        var rec = findEntryRecord(section, entryId);
+        entry = rec ? rec.entry : null;
+      }
+      if (section && entry) {
+        row.insertAdjacentHTML('afterend', renderRulesPanel(section, entry, pendingDelete));
+      } else {
+        renderWatchlistAccordion();
+      }
+    }
   };
 
   window.beginAddEntry = function (section) {
@@ -2219,6 +2767,8 @@
   };
 
   window.submitAddEntry = function (section) {
+    var key = actionKey('submit-add-entry', section);
+    if (isActionPending(key)) return;
     var input = document.getElementById('add-entry-input-' + section);
     if (!input) return;
     var value = input.value.trim();
@@ -2227,6 +2777,10 @@
     var meta = SECTION_META[section];
     var body = {};
     body[meta.keyField] = value;
+
+    var submitBtn = document.querySelector('[data-action="submit-add-entry"][data-section="' + cssEscape(section) + '"]');
+    beginPendingAction(key, 'Adding entry...');
+    setButtonLoading(submitBtn, true);
 
     fetch('/api/watchlist/' + encodeURIComponent(section), {
       method: 'POST',
@@ -2237,11 +2791,15 @@
         return ensureOkResponse(response, 'Failed to add entry.');
       })
       .then(function () {
+        endPendingAction(key);
+        setButtonLoading(submitBtn, false);
         state.addingEntry = null;
         setWorkspaceFlash('Entry added to ' + meta.label + '.', 'success');
         return loadSettings();
       })
       .catch(function (err) {
+        endPendingAction(key);
+        setButtonLoading(submitBtn, false);
         handleRequestFailure(err);
         setWorkspaceFlash(errorMessageForUser(err, 'Failed to add entry.'), 'error');
       });
@@ -2308,6 +2866,8 @@
     pending.restoring = true;
     pending.isFading = false;
     clearScheduledPendingDelete(pending);
+    var undoKey = actionKey('undo-delete-entry', entryId);
+    beginPendingAction(undoKey, 'Restoring entry...');
     renderWatchlistAccordion();
 
     Promise.resolve(pending.deletePromise)
@@ -2355,14 +2915,6 @@
                   var restoredRuleID = (createdRule && createdRule.id) || '';
                   if (!restoredRuleID) throw new Error('restore-entry-rule-id');
                   restoredRuleIDs.push(restoredRuleID);
-                  return fetch('/api/watchlist/rules/' + encodeURIComponent(restoredRuleID), {
-                    method: 'PUT',
-                    headers: jsonHeaders(),
-                    body: JSON.stringify(body)
-                  });
-                })
-                .then(function (response) {
-                  return ensureOkResponse(response, 'Failed to restore entry rule.');
                 });
             });
           })(cloneData(rules[i]));
@@ -2387,6 +2939,7 @@
         return loadSettings();
       })
       .then(function (result) {
+        endPendingAction(undoKey);
         if (result && result.skipped) return;
         clearPendingRuleDeletesForEntry(section, entryId);
         clearPendingEntryDelete(entryId);
@@ -2401,6 +2954,7 @@
         setWorkspaceFlash('Entry restored.', 'success');
       })
       .catch(function (err) {
+        endPendingAction(undoKey);
         pending.restoring = false;
         schedulePendingDelete(pending, function () {
           expirePendingEntryDelete(entryId);
@@ -2482,8 +3036,15 @@
       body.executable = target;
     }
 
+    var saveKey = actionKey('save-rule-editor', ruleId || entryId);
+    if (isActionPending(saveKey)) return;
+    var saveBtn = document.querySelector('#rule-editor-active [data-action="save-rule-editor"]');
+    beginPendingAction(saveKey, ruleId ? 'Updating rule...' : 'Adding rule...');
+    setButtonLoading(saveBtn, true);
+
     if (ruleId) {
-      var existingRule = state.editingRule.rule || (findRuleRecord(ruleId) && findRuleRecord(ruleId).rule) || null;
+      var ruleRecord = state.editingRule.rule ? null : findRuleRecord(ruleId);
+      var existingRule = state.editingRule.rule || (ruleRecord && ruleRecord.rule) || null;
       if (existingRule) {
         if (existingRule.order) body.order = existingRule.order;
         if (existingRule.expires) body.expires = existingRule.expires;
@@ -2499,11 +3060,15 @@
           return ensureOkResponse(response, 'Failed to update rule.');
         })
         .then(function () {
+          endPendingAction(saveKey);
+          setButtonLoading(saveBtn, false);
           state.editingRule = null;
           setWorkspaceFlash('Rule updated.', 'success');
           return loadSettings();
         })
         .catch(function (err) {
+          endPendingAction(saveKey);
+          setButtonLoading(saveBtn, false);
           handleRequestFailure(err);
           setWorkspaceFlash(errorMessageForUser(err, 'Failed to update rule.'), 'error');
         });
@@ -2518,11 +3083,15 @@
           return ensureOkResponse(response, 'Failed to add rule.');
         })
         .then(function () {
+          endPendingAction(saveKey);
+          setButtonLoading(saveBtn, false);
           state.editingRule = null;
           setWorkspaceFlash('Rule added.', 'success');
           return loadSettings();
         })
         .catch(function (err) {
+          endPendingAction(saveKey);
+          setButtonLoading(saveBtn, false);
           handleRequestFailure(err);
           setWorkspaceFlash(errorMessageForUser(err, 'Failed to add rule.'), 'error');
         });
@@ -2589,6 +3158,8 @@
     pending.restoring = true;
     pending.isFading = false;
     clearScheduledPendingDelete(pending);
+    var undoRuleKey = actionKey('undo-delete-rule', ruleId);
+    beginPendingAction(undoRuleKey, 'Restoring rule...');
     renderWatchlistAccordion();
 
     Promise.resolve(pending.deletePromise)
@@ -2610,17 +3181,7 @@
           .then(function (createdRule) {
             restoredRuleID = (createdRule && createdRule.id) || '';
             if (!restoredRuleID) throw new Error('restore-rule-id');
-            return fetch('/api/watchlist/rules/' + encodeURIComponent(restoredRuleID), {
-              method: 'PUT',
-              headers: jsonHeaders(),
-              body: JSON.stringify(body)
-            });
-          })
-          .then(function (response) {
-            return ensureOkResponse(response, 'Failed to sync restored rule.');
-          })
-          .then(function () {
-            return loadSettings();
+            return createdRule;
           });
       })
       .then(function (result) {
@@ -2631,7 +3192,7 @@
         var ruleIDs = [];
         var rules = entryRecord.entry.rules || [];
         for (var i = 0; i < rules.length; i++) {
-          if (rules[i].id !== restoredRuleID) {
+          if (rules[i].id !== restoredRuleID && rules[i].id !== ruleId) {
             ruleIDs.push(rules[i].id);
           }
         }
@@ -2641,25 +3202,29 @@
         if (insertIndex > ruleIDs.length) insertIndex = ruleIDs.length;
         ruleIDs.splice(insertIndex, 0, restoredRuleID);
 
-        return fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(entryId) + '/rules/reorder', {
-          method: 'PUT',
-          headers: jsonHeaders(),
-          body: JSON.stringify({ rule_ids: ruleIDs })
-        })
-          .then(function (response) {
-            return ensureOkResponse(response, 'Failed to restore rule order.');
-          })
-          .then(function () {
-            return loadSettings();
-          });
+        var reorderPromise = ruleIDs.length > 1
+          ? fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(entryId) + '/rules/reorder', {
+              method: 'PUT',
+              headers: jsonHeaders(),
+              body: JSON.stringify({ rule_ids: ruleIDs })
+            }).then(function (response) {
+              return ensureOkResponse(response, 'Failed to restore rule order.');
+            })
+          : Promise.resolve();
+
+        return reorderPromise.then(function () {
+          return loadSettings();
+        });
       })
       .then(function (result) {
+        endPendingAction(undoRuleKey);
         if (result && result.skipped) return;
         clearPendingRuleDelete(ruleId);
         renderWatchlistAccordion();
         setWorkspaceFlash('Rule restored.', 'success');
       })
       .catch(function (err) {
+        endPendingAction(undoRuleKey);
         pending.restoring = false;
         schedulePendingDelete(pending, function () {
           expirePendingRuleDelete(ruleId);
@@ -2676,7 +3241,7 @@
 
   // ── Rule drag-and-drop reordering ──
 
-  var dragState = { ruleId: null, section: null, entryId: null };
+  var dragState = { ruleId: null, section: null, entryId: null, overCard: null };
 
   document.getElementById('wl-accordion').addEventListener('dragstart', function (e) {
     var card = e.target.closest('.wl-rule-card');
@@ -2685,6 +3250,7 @@
     var panel = card.closest('.wl-rules-panel');
     dragState.section = panel.dataset.section;
     dragState.entryId = panel.dataset.entryId;
+    dragState.overCard = null;
     card.classList.add('wl-rule-dragging');
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', card.dataset.ruleId);
@@ -2693,10 +3259,10 @@
   document.getElementById('wl-accordion').addEventListener('dragend', function (e) {
     var card = e.target.closest('.wl-rule-card');
     if (card) card.classList.remove('wl-rule-dragging');
-    document.querySelectorAll('.wl-rule-drag-over').forEach(function (el) {
-      el.classList.remove('wl-rule-drag-over');
-    });
-    dragState = { ruleId: null, section: null, entryId: null };
+    if (dragState.overCard) {
+      dragState.overCard.classList.remove('wl-rule-drag-over');
+    }
+    dragState = { ruleId: null, section: null, entryId: null, overCard: null };
   });
 
   document.getElementById('wl-accordion').addEventListener('dragover', function (e) {
@@ -2707,15 +3273,21 @@
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
 
-    // Show drop indicator
-    document.querySelectorAll('.wl-rule-drag-over').forEach(function (el) {
-      el.classList.remove('wl-rule-drag-over');
-    });
-    card.classList.add('wl-rule-drag-over');
+    if (card !== dragState.overCard) {
+      if (dragState.overCard) {
+        dragState.overCard.classList.remove('wl-rule-drag-over');
+      }
+      card.classList.add('wl-rule-drag-over');
+      dragState.overCard = card;
+    }
   });
 
   document.getElementById('wl-accordion').addEventListener('drop', function (e) {
     e.preventDefault();
+    if (dragState.overCard) {
+      dragState.overCard.classList.remove('wl-rule-drag-over');
+      dragState.overCard = null;
+    }
     var targetCard = e.target.closest('.wl-rule-card');
     if (!targetCard || !dragState.ruleId) return;
     var panel = targetCard.closest('.wl-rules-panel');
@@ -2745,6 +3317,8 @@
     }
 
     // Send reorder to backend
+    var reorderKey = actionKey('reorder-rules', entryId);
+    beginPendingAction(reorderKey, 'Reordering rules...');
     fetch('/api/watchlist/' + encodeURIComponent(section) + '/' + encodeURIComponent(entryId) + '/rules/reorder', {
       method: 'PUT',
       headers: jsonHeaders(),
@@ -2754,9 +3328,11 @@
         return ensureOkResponse(response, 'Failed to reorder rules.');
       })
       .then(function () {
+        endPendingAction(reorderKey);
         return loadSettings();
       })
       .catch(function (err) {
+        endPendingAction(reorderKey);
         handleRequestFailure(err);
         setWorkspaceFlash(errorMessageForUser(err, 'Failed to reorder rules.'), 'error');
       });
@@ -2766,10 +3342,11 @@
 
   var searchInput = document.getElementById('wl-search');
   if (searchInput) {
-    searchInput.addEventListener('input', function () {
+    var onWatchlistSearch = debounce(function () {
       state.searchQuery = searchInput.value;
       renderWatchlistAccordion();
-    });
+    }, SEARCH_DEBOUNCE_MS);
+    searchInput.addEventListener('input', onWatchlistSearch);
   }
 
   document.querySelectorAll('.wl-filter-pill').forEach(function (pill) {
@@ -2784,24 +3361,41 @@
 
   var liveSearchInput = document.getElementById('live-search');
   if (liveSearchInput) {
-    liveSearchInput.addEventListener('input', function () {
+    var onLiveSearch = debounce(function () {
       state.liveSearchQuery = liveSearchInput.value;
-      renderLiveLog();
-    });
+      renderLiveLog(true);
+    }, SEARCH_DEBOUNCE_MS);
+    liveSearchInput.addEventListener('input', onLiveSearch);
   }
 
   var liveDecisionFilter = document.getElementById('live-filter-decision');
   if (liveDecisionFilter) {
     liveDecisionFilter.addEventListener('change', function () {
       state.liveDecisionFilter = liveDecisionFilter.value;
-      renderLiveLog();
+      renderLiveLog(true);
     });
   }
 
   // ── Audit search listeners ──
 
-  document.getElementById('audit-search').addEventListener('input', renderAuditTable);
-  document.getElementById('audit-filter-decision').addEventListener('change', renderAuditTable);
+  var onAuditSearch = debounce(function () {
+    state.auditVisibleLimit = AUDIT_PAGE_SIZE;
+    renderAuditTable();
+  }, SEARCH_DEBOUNCE_MS);
+  document.getElementById('audit-search').addEventListener('input', onAuditSearch);
+  document.getElementById('audit-filter-decision').addEventListener('change', function () {
+    state.auditVisibleLimit = AUDIT_PAGE_SIZE;
+    renderAuditTable();
+  });
+
+  var taintHistoryDetails = document.getElementById('taint-history-details');
+  if (taintHistoryDetails) {
+    taintHistoryDetails.addEventListener('toggle', function () {
+      if (taintHistoryDetails.open && state.activeMode === 'taint') {
+        renderTaintHistory();
+      }
+    });
+  }
 
   // ── Raw watchlist form ──
 
@@ -2815,6 +3409,11 @@
 
   document.getElementById('watchlist-form').addEventListener('submit', function (evt) {
     evt.preventDefault();
+    var saveKey = 'save-raw-watchlist';
+    if (isActionPending(saveKey)) return;
+    var saveBtn = document.getElementById('btn-save-watchlist');
+    beginPendingAction(saveKey, 'Saving watchlist...');
+    setButtonLoading(saveBtn, true);
     setWatchlistStatus('Saving watchlist...', 'pending');
 
     fetch('/api/settings', {
@@ -2829,18 +3428,24 @@
         return response.json();
       })
       .then(function (data) {
+        endPendingAction(saveKey);
+        setButtonLoading(saveBtn, false);
         state.watchlist = data && data.watchlist ? data.watchlist : state.watchlist;
         state.watchlistText = (data && data.watchlist_text) || document.getElementById('watchlist-input').value;
         state.watchlistDraft = state.watchlistText;
         state.watchlistDirty = false;
         document.getElementById('watchlist-input').value = state.watchlistText;
+        rulesVersion += 1;
+        pruneExpandedEntries();
         setWatchlistStatus('Watchlist saved and reloaded', 'success');
         setWorkspaceFlash('Watchlist updated.', 'success');
-        renderWatchlistAccordion();
+        if (state.activeMode === 'policies') renderWatchlistAccordion();
         renderLiveLog();
         renderAuditTable();
       })
       .catch(function (err) {
+        endPendingAction(saveKey);
+        setButtonLoading(saveBtn, false);
         handleRequestFailure(err);
         setWatchlistStatus(errorMessageForUser(err, 'Failed to save watchlist'), 'error');
       });
@@ -2901,6 +3506,10 @@
         case 'focus-audit-event':
           window.focusAuditEvent(target.getAttribute('data-event-id') || '');
           break;
+        case 'audit-load-more':
+          state.auditVisibleLimit += AUDIT_PAGE_SIZE;
+          renderAuditTable();
+          break;
         case 'toggle-section':
           window.toggleWatchlistSection(target);
           break;
@@ -2958,17 +3567,14 @@
 
   // ── Init ──
 
+  setConsoleMode(state.consoleMode);
+  applyHashMode();
+
   if (!TOKEN) {
     setBackendState('unauthorized', 'No NARC auth token was provided. Open the UI with the current #token=... URL from `narc start` or run `./narc ui`.');
   } else {
-    loadEvents();
-    loadMutedAlerts();
-    loadSettings();
-    loadTaint();
+    loadInitialData();
     connectWS();
   }
-
-  setConsoleMode(state.consoleMode);
-  applyHashMode();
 
 })();
