@@ -107,13 +107,13 @@ func settingsPayload(store *watchlist.Store, enforcementPaused EnforcementPaused
 		return settingsSnapshot{}, nil
 	}
 
-	watchlistText, err := store.GetText()
+	wl, watchlistText, err := store.Snapshot()
 	if err != nil {
 		return settingsSnapshot{}, err
 	}
 
 	return settingsSnapshot{
-		Watchlist:         store.Get(),
+		Watchlist:         wl,
 		WatchlistText:     watchlistText,
 		EnforcementPaused: enforcementPaused != nil && enforcementPaused(),
 	}, nil
@@ -492,6 +492,11 @@ func parseWatchlistRulesPath(path string) (section, entryID string, ok bool) {
 // Hub returns the WebSocket hub.
 func (s *Server) Hub() *Hub {
 	return s.hub
+}
+
+// HasWSClients reports whether at least one WebSocket client is currently connected.
+func (s *Server) HasWSClients() bool {
+	return s != nil && s.hub != nil && s.hub.ClientCount() > 0
 }
 
 // SetTaintActions configures callbacks for live taint management endpoints.

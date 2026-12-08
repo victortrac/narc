@@ -815,7 +815,7 @@ func (d *Daemon) refreshEnforcementState(when time.Time) error {
 	if paused {
 		if loader := d.getLoader(); loader != nil {
 			if d.taintGraph != nil {
-				for pid := range d.taintGraph.State().LiveProcesses {
+				for _, pid := range d.taintGraph.LivePIDs() {
 					if err := loader.RemoveTaintedProcess(pid); err != nil && !isMissingBPFMapKeyError(err) {
 						return fmt.Errorf("clearing tainted pid %d while paused: %w", pid, err)
 					}
@@ -850,7 +850,11 @@ func (d *Daemon) refreshEnforcementState(when time.Time) error {
 		return nil
 	}
 	if d.taintGraph != nil {
-		for pid, proc := range d.taintGraph.State().LiveProcesses {
+		for _, pid := range d.taintGraph.LivePIDs() {
+			proc, ok := d.taintGraph.LiveProcess(pid)
+			if !ok {
+				continue
+			}
 			d.syncExecutableNetworkPolicies(pid, proc.Executable, when)
 			d.syncTaintedProcessNetworkPolicy(pid)
 		}
@@ -1567,16 +1571,16 @@ func (d *Daemon) applyWatchlistWithOptions(wl watchlist.Watchlist, opts applyWat
 	}
 
 	if d.taintGraph != nil {
-		resolveDerivedStart := time.Now()
-		derivedCount := 0
-		for path := range d.taintGraph.State().DerivedFiles {
-			if entry, ok := watcher.ResolveSinglePath(path); ok {
+		derivedPaths := d.taintGraph.DerivedPaths()
+		if len(derivedPaths) > 0 {
+			resolveDerivedStart := time.Now()
+			resolved := watcher.ResolvePaths(derivedPaths)
+			for _, entry := range resolved {
 				newFast[newInodeCacheKey(entry.Dev, entry.Inode)] = entry.Path
-				derivedCount++
 			}
-		}
-		if derivedCount > 0 {
-			d.debugf("watcher.ResolveSinglePath for %d derived watchlist paths completed in %s", derivedCount, time.Since(resolveDerivedStart))
+			if len(resolved) > 0 {
+				d.debugf("watcher.ResolvePaths for %d derived watchlist paths completed in %s", len(resolved), time.Since(resolveDerivedStart))
+			}
 		}
 	}
 
@@ -2511,7 +2515,7 @@ func (d *Daemon) taintSnapshot() taint.State {
 const taintSaveThrottleInterval = 250 * time.Millisecond
 
 func (d *Daemon) broadcastTaintUpdate() {
-	if d == nil || d.server == nil {
+	if d == nil || d.server == nil || !d.server.HasWSClients() {
 		return
 	}
 	hub := d.server.Hub()
@@ -2732,7 +2736,7 @@ func (d *Daemon) recordFileReadTaintForExecutable(e *events.Event, securityExe s
 		return false
 	}
 	if strings.EqualFold(e.Decision, "denied") || d.isTaintExemptRead(securityExe, e.FilePath) {
-		if _, alreadyTainted := d.taintGraph.State().LiveProcesses[e.PID]; !alreadyTainted {
+		if !d.taintGraph.IsLiveTainted(e.PID) {
 			if loader := d.getLoader(); loader != nil {
 				_ = loader.RemoveTaintedProcess(e.PID)
 			}
@@ -2760,7 +2764,7 @@ func (d *Daemon) recordExecTaint(pid uint32, executable string, when time.Time) 
 	if d.taintGraph == nil {
 		return false
 	}
-	if len(d.taintGraph.State().LiveProcesses) == 0 {
+	if len(d.taintGraph.LivePIDs()) == 0 {
 		return false
 	}
 
@@ -2879,10 +2883,8 @@ func (d *Daemon) hasTrackedProcessState(tgid uint32) bool {
 	if cache != nil && cache.HasPID(tgid) {
 		return true
 	}
-	if d.taintGraph != nil {
-		if _, ok := d.taintGraph.State().LiveProcesses[tgid]; ok {
-			return true
-		}
+	if d.taintGraph != nil && d.taintGraph.IsLiveTainted(tgid) {
+		return true
 	}
 	return false
 }
@@ -3058,8 +3060,7 @@ func (d *Daemon) syncTaintedProcessNetworkPolicy(pid uint32) {
 		return
 	}
 
-	state := d.taintGraph.State()
-	proc, ok := state.LiveProcesses[pid]
+	proc, ok := d.taintGraph.LiveProcess(pid)
 	if !ok {
 		return
 	}
@@ -3146,7 +3147,7 @@ func (d *Daemon) syncAllTaintedProcesses() {
 	if d.taintGraph == nil {
 		return
 	}
-	for pid := range d.taintGraph.State().LiveProcesses {
+	for _, pid := range d.taintGraph.LivePIDs() {
 		d.syncTaintedProcessNetworkPolicy(pid)
 	}
 }
@@ -3188,8 +3189,7 @@ func (d *Daemon) markNetworkEventTaint(e *events.Event) bool {
 		return false
 	}
 
-	state := d.taintGraph.State()
-	proc, ok := state.LiveProcesses[e.PID]
+	proc, ok := d.taintGraph.LiveProcess(e.PID)
 	if !ok {
 		return false
 	}
@@ -3411,7 +3411,7 @@ func (d *Daemon) readFileEvents(ctx context.Context) {
 		if strictExe != "" {
 			e.Executable = strictExe
 		} else {
-			e.Executable = procutil.ResolveExecutable(e.PID, e.Comm)
+			e.Executable = procutil.LookupCommPath(e.Comm)
 		}
 		e.FilePath = d.resolveAuditFilePath(e.Dev, e.Inode, e.FilePath)
 		e.Type = events.FileAccess
@@ -3464,7 +3464,7 @@ func (d *Daemon) readNetworkEvents(ctx context.Context) {
 		if strictExe != "" {
 			e.Executable = strictExe
 		} else {
-			e.Executable = procutil.ResolveExecutable(e.PID, e.Comm)
+			e.Executable = procutil.LookupCommPath(e.Comm)
 		}
 		if !d.prepareNetworkEventForExecutable(&e, strictExe, when) {
 			d.debugf("network event dropped by prepareNetworkEvent pid=%d dst=%s", e.PID, networkEventLogDestination(e))

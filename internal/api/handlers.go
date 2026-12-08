@@ -487,11 +487,13 @@ func (h *Handlers) ListEvents(w http.ResponseWriter, r *http.Request) {
 	var evts []events.Event
 	if limit == 0 {
 		evts = []events.Event{}
+	} else if limit > 0 {
+		evts = h.processor.EventsWindow(limit)
+		if evts == nil {
+			evts = []events.Event{}
+		}
 	} else {
 		evts = h.processor.Events()
-		if limit > 0 && len(evts) > limit {
-			evts = evts[len(evts)-limit:]
-		}
 		if evts == nil {
 			evts = []events.Event{}
 		}
@@ -533,17 +535,11 @@ func (h *Handlers) BlockEvent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	section, path, destination := resourceInfoForEvent(event)
-	entry, _, err := h.store.FindOrCreateEntry(section, path, destination)
-	if err != nil {
-		http.Error(w, "failed to find or create entry: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
 	rule := watchlist.Rule{
 		Executable: executableForEvent(event),
 		Decision:   "deny",
 	}
-	created, err := h.store.AddRule(section, entry.ID, rule)
+	_, created, _, err := h.store.FindOrCreateEntryAndAddRule(section, path, destination, rule)
 	if err != nil {
 		http.Error(w, "failed to add rule: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -690,18 +686,12 @@ func (h *Handlers) TrustEvent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	section, path, _ := resourceInfoForEvent(event)
-	entry, _, err := h.store.FindOrCreateEntry(section, path, "")
-	if err != nil {
-		http.Error(w, "failed to find or create entry: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
 	rule := watchlist.Rule{
 		Executable: executableForEvent(event),
 		Decision:   "allow",
 		NoTaint:    true,
 	}
-	created, err := h.store.AddRule(section, entry.ID, rule)
+	_, created, _, err := h.store.FindOrCreateEntryAndAddRule(section, path, "", rule)
 	if err != nil {
 		http.Error(w, "failed to add rule: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -736,8 +726,7 @@ func (h *Handlers) ListPrompts(w http.ResponseWriter, r *http.Request) {
 
 // ListSettings handles GET /api/settings and returns the current watchlist.
 func (h *Handlers) ListSettings(w http.ResponseWriter, r *http.Request) {
-	wl := h.store.Get()
-	watchlistText, err := h.store.GetText()
+	wl, watchlistText, err := h.store.Snapshot()
 	if err != nil {
 		http.Error(w, "failed to load watchlist text: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -782,11 +771,11 @@ func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	next := h.store.Get()
 	updatingEnforcement := body.EnforcementPaused != nil && h.onEnforcement != nil
 	deferBroadcast := modifiedWatchlist && updatingEnforcement
 
 	if modifiedWatchlist && h.onWatchlistUpdate != nil {
+		next := h.store.Get()
 		if deferBroadcast {
 			h.suppressWatchlistBroadcast.Store(true)
 		}
@@ -821,14 +810,14 @@ func (h *Handlers) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	watchlistText, err := h.store.GetText()
+	wlSnapshot, watchlistText, err := h.store.Snapshot()
 	if err != nil {
 		http.Error(w, "failed to reload watchlist text: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	snapshot := settingsSnapshot{
-		Watchlist:         next,
+		Watchlist:         wlSnapshot,
 		WatchlistText:     watchlistText,
 		EnforcementPaused: h.enforcementPaused != nil && h.enforcementPaused(),
 	}
@@ -914,13 +903,8 @@ func (h *Handlers) RespondToPromptDecision(promptID, decision string) error {
 	// BEFORE consuming the prompt so transient errors remain retryable.
 	if !isOnce {
 		previous := h.store.Get()
-		entry, _, err := h.store.FindOrCreateEntry(section, path, destination)
+		_, created, _, err := h.store.FindOrCreateEntryAndAddRule(section, path, destination, rule)
 		if err != nil {
-			return err
-		}
-		created, err := h.store.AddRule(section, entry.ID, rule)
-		if err != nil {
-			_ = h.store.Save(previous)
 			return err
 		}
 		if err := h.reloadEffectiveWatchlistState(); err != nil {
@@ -1050,16 +1034,11 @@ func (h *Handlers) AllowDeniedEvent(eventID string) error {
 	}
 
 	section, path, destination := resourceInfoForEvent(event)
-	entry, _, err := h.store.FindOrCreateEntry(section, path, destination)
-	if err != nil {
-		return err
-	}
-
 	rule := watchlist.Rule{
 		Executable: executableForEvent(event),
 		Decision:   "allow",
 	}
-	created, err := h.store.AddRule(section, entry.ID, rule)
+	_, created, _, err := h.store.FindOrCreateEntryAndAddRule(section, path, destination, rule)
 	if err != nil {
 		return err
 	}
